@@ -1,0 +1,35 @@
+data/learning.json
+data/corrections.jsonl
+data/learning.tmp
+__pycache__/
+.pytest_cache/
+venv/
+*_comparison.png
+
+# ── Real receipts ────────────────────────────────────────────────────────────
+# Real invoices carry personal data: customer names, addresses, membership and
+# order numbers. That is true of the images AND of the ground truth (.json)
+# and OCR text (.txt) beside them, so the whole folders stay out of Git. Only
+# the READMEs are committed.
+#
+# A fresh clone therefore has no receipts. Both evaluators skip what they
+# cannot find, and the end-to-end tests in tests/test_api.py are guarded with
+# skipif, so `pytest` stays green without them. Keep your receipts locally,
+# or in private storage, to run the evaluation.
+
+samples/*
+!samples/.gitkeep
+!samples/README.md
+
+evaluate/data/*
+!evaluate/data/.gitkeep
+!evaluate/data/README.md
+
+# Written by the evaluators on every run
+evaluate/field_results.json
+evaluate/ocr_results.json
+data/snapshots/
+
+# Layout-model training data and trained weights (large; training data has receipt text)
+kie/data/
+models/kie/

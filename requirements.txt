@@ -1,0 +1,52 @@
+# ── Core service ─────────────────────────────────────────────────────────────
+fastapi>=0.115
+uvicorn[standard]>=0.32
+python-multipart>=0.0.9      # required for UploadFile
+pydantic>=2.9
+
+# ── Vision + OCR ─────────────────────────────────────────────────────────────
+opencv-python-headless>=4.10
+numpy>=1.26
+Pillow>=10.4
+
+# Primary OCR engine: RapidOCR = PaddleOCR's PP-OCR models on onnxruntime.
+# Free (Apache-2.0), fully offline, CPU only, ~35 MB of models bundled in
+# the wheel (PP-OCRv6 detector + recogniser). No account or API key.
+rapidocr>=3.4
+onnxruntime>=1.18
+
+# Fallback / A-B comparison engine (system Tesseract binary still required
+# for this one — see the note at the bottom).
+pytesseract>=0.3.13
+
+# ── PDF handling ─────────────────────────────────────────────────────────────
+PyMuPDF>=1.24                # digital PDFs: read the text layer, skip OCR
+
+# ── Machine learning ─────────────────────────────────────────────────────────
+scikit-learn>=1.5
+pandas>=2.2
+joblib>=1.4
+
+# ── Tests ────────────────────────────────────────────────────────────────────
+pytest>=8.0
+
+# ── Notes ────────────────────────────────────────────────────────────────────
+# * Use Python 3.10 – 3.12 for the virtual environment. onnxruntime wheels
+#   for very new interpreters (3.14) may lag; if `pip install onnxruntime`
+#   cannot find a wheel, create the venv with 3.12.
+# * Tesseract (optional now): Windows https://github.com/UB-Mannheim/tesseract/wiki
+#   macOS `brew install tesseract`, Ubuntu `sudo apt install tesseract-ocr`.
+# * OCR_ENGINE=rapid|tesseract|auto  selects the engine (default auto = rapid).
+# * OCR_REC_LANG=en  swaps in the English-only PP-OCRv4 recogniser (downloads
+#   ~10 MB once); the bundled model works fully offline.
+# * The classifier model must be trained once after cloning:
+#       python -m train.seed_data && python -m train.train_classifier
+# * LEARNING_STORE=path/to/learning.json  where user corrections are kept
+#   (default data/learning.json); MAX_PDF_PAGES=10 for scanned PDFs.
+
+# Required by FastAPI's TestClient for `python -m pytest`. Newer Starlette
+# (1.x) uses httpx2, older versions use httpx; both are listed so either works.
+httpx>=0.27
+httpx2>=0.28
+# The local LLM (app/llm.py) needs NO extra package: it talks to Ollama over
+# HTTP with the standard library. Install Ollama itself: see LLM_SETUP.md.

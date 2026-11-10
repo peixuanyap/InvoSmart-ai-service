@@ -1,0 +1,6 @@
+# Layout model (KIE). Needed to TRAIN (Colab) and to SERVE a trained model.
+# The AI service runs without these: no model in models/kie -> rules only.
+torch>=2.2
+transformers>=4.40
+# CORD conversion on Colab only:
+datasets>=2.18
