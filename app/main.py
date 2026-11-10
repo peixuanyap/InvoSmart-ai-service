@@ -1,6 +1,7 @@
 """
 InvoSmart AI microservice.
 
+    uvicorn app.main:app --reload --reload-dir app --port 8001
     uvicorn app.main:app --reload --port 8001
 
 Contract with the Node backend: this service is STATELESS and knows nothing

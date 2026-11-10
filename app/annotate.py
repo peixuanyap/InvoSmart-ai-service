@@ -540,10 +540,14 @@ def _item_parts(result, item: dict, line_ids: list[int]) -> dict:
         # row's own index at the left margin, and never a digit inside the name
         # ("SPF50") — so only numbers after the last word of text count.
         last_text = max((k for k, t in enumerate(toks) if t.kind == "text"), default=-1)
-        q = [t for k, t in enumerate(toks) if k > last_text and t.kind in ("int", "qtydec")
-             and _close(t.value, qty, 0.001)]
+        # A Qty column printed with two decimals ("1.00", "15.00") tokenises as
+        # money; it counts too, as long as it is not the price or the amount.
+        taken = {id(x[1]) for x in (price_tok, amount_tok) if x}
+        qty_kinds = lambda t: t.kind in ("int", "qtydec") or (t.kind == "money" and not t.negative
+                                                             and id(t) not in taken)
+        q = [t for k, t in enumerate(toks) if k > last_text and qty_kinds(t) and _close(t.value, qty, 0.001)]
         if not q:
-            q = [t for k, t in enumerate(toks) if t.kind in ("int", "qtydec") and _close(t.value, qty, 0.001)
+            q = [t for k, t in enumerate(toks) if qty_kinds(t) and _close(t.value, qty, 0.001)
                  and not (k == 0 and len(toks) > 1 and toks[1].kind == "text")]
         if q:
             anchors = [x[1] for x in (price_tok, amount_tok) if x]

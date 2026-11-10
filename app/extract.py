@@ -38,7 +38,9 @@ RE_TIME_COLON = re.compile(r"\b([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?\s*(AM|P
 RE_TIME_DOT = re.compile(r"(?<![$.\d,])\b([01]?\d|2[0-3])\.([0-5]\d)\b(?!\d|\.\d|\s*(?:AM|PM)?\s*(?:RM|USD|MYR|%))", re.I)
 RE_INVOICE_NO = re.compile(r"\b[A-Z]{1,6}[-/]?\d{2,6}[-/]?\d{0,6}\b")
 RE_RECEIPT_NO = re.compile(r"\b\d{3,4}-\d{1,4}-\d{4,10}\b")
-RE_MY_PHONE = re.compile(r"(?:tel|phone|fax|whatsapp|hp|h/p)?\s*[:.]?\s*(\+?6?0\d{1,2}[-\s]?\d{3,4}[-\s]?\d{3,4})", re.I)
+RE_MY_PHONE = re.compile(r"(?:tel|phone|fax|whatsapp|hp|h/p)?\s*[:.]?\s*(?<![\d-])(\+?6?0\d{1,2}[-\s]?\d{3,4}[-\s]?\d{3,4})", re.I)
+# North American "800-123-4567" / "(800) 123-4567": used only on a document that says it is from the US.
+RE_US_PHONE = re.compile(r"(?<![\d-])(?:\+?1[-\s.]?)?\(?(\d{3})\)?[-\s.]?(\d{3})[-\s.](\d{4})(?![\d-])")
 
 DATE_PATTERNS: list[tuple[re.Pattern, list[str]]] = [
     (re.compile(r"\b(\d{4}-\d{2}-\d{2})\b"), ["%Y-%m-%d"]),
@@ -53,7 +55,8 @@ DATE_PATTERNS: list[tuple[re.Pattern, list[str]]] = [
 ANCHORS = {
     "invoice_number": ["invoice no", "invoice number", "inv no", "inv.no", "inv #", "no invois", "no. invois",
                        "resit no", "no resit", "receipt no", "receipt #", "bill no", "doc no", "tax invoice no",
-                       "ref no", "trans no", "order no", "slip no", "chk no", "check no"],
+                       "ref no", "trans no", "order no", "slip no", "chk no", "check no",
+                       "po no", "po number", "p o no", "purchase order no", "purchase order number"],
     "issue_date":     ["date", "tarikh", "invoice date", "tarikh invois", "dated", "issued on"],
     "issue_time":     ["time", "masa"],
     "buyer_name":     ["customer name", "buyer name", "nama pelanggan", "bill to", "sold to", "customer", "pelanggan",
@@ -87,6 +90,7 @@ GENERIC_TITLES = {
     "resit", "invois", "invois cukai", "sebut harga", "penyata", "bill", "sales receipt", "customer copy",
     "duplicate copy", "copy", "welcome", "thank you",
     "order receipt", "payment receipt", "e-receipt", "tax receipt", "purchase receipt", "delivery order",
+    "purchase order", "sales order", "proforma invoice", "pro forma invoice", "packing list", "pesanan belian",
 }
 COMPANY_SUFFIXES = ("SDN BHD", "SDN. BHD", "BHD", "BERHAD", "ENTERPRISE", "TRADING", "RESTORAN",
                     "RESTAURANT", "CAFE", "KEDAI", "PLT", "PBC", "LLC", "LTD", "INC", "CORP", "LLP",
@@ -257,6 +261,9 @@ def extract_registration_no(result: OcrResult, item_start: int) -> FieldResult:
     return FieldResult("registration_no", brns[0], 78, "pattern", brns)
 
 
+_RE_NUMERIC_DATE = re.compile(r"(\d{1,2})([/.-])(\d{1,2})\2(\d{2}|\d{4})")
+
+
 def _parse_date(raw: str, fmts: list[str]) -> str | None:
     for f in fmts:
         try:
@@ -265,7 +272,26 @@ def _parse_date(raw: str, fmts: list[str]) -> str | None:
             continue
         if 2000 <= dt.year <= datetime.now().year + 1:
             return dt.strftime("%Y-%m-%d")
+    # Malaysian documents print day first, so DD/MM is always tried first. Only
+    # when that is IMPOSSIBLE — "04/26/2017" has no month 26 — is the date read
+    # month first (US style). An ambiguous "04/05/2017" stays 4 May.
+    m = _RE_NUMERIC_DATE.fullmatch(raw.strip())
+    if m and int(m.group(1)) <= 12 < int(m.group(3)) <= 31:
+        sep = m.group(2)
+        for f in (f"%m{sep}%d{sep}%Y", f"%m{sep}%d{sep}%y"):
+            try:
+                dt = datetime.strptime(raw.strip(), f)
+            except ValueError:
+                continue
+            if 2000 <= dt.year <= datetime.now().year + 1:
+                return dt.strftime("%Y-%m-%d")
     return None
+
+
+# Dates that are NOT the issue date: a delivery, due, expiry or payment date.
+_RE_OTHER_DATE = re.compile(r"\b(delivery|due|expiry|expiration|ship(?:ping)?|payment|valid(?:ity)?|"
+                            r"start|end|check[- ]?(?:in|out)|arrival|departure)\s+date\b|\bdate\s+due\b|"
+                            r"\b(?:tarikh\s+(?:hantar|akhir|tamat))\b", re.I)
 
 
 _RE_GLUED_YEAR_TIME = re.compile(r"(\d{4})(\d{1,2}:\d{2})")
@@ -279,7 +305,31 @@ def _unglue_datetime(text: str) -> str:
 
 def extract_date(result: OcrResult) -> FieldResult:
     candidates: list[tuple[str, float]] = []
+    # A "Delivery Date" / "Due Date" row, and the row printed under such a
+    # header, carry another date: never the date of issue.
+    other = set()
+    spans = []                      # (x0, x1, bottom, height) of each "Delivery Date"-style heading
+    for i, ln in enumerate(result.lines):
+        m = _RE_OTHER_DATE.search(ln.text)
+        if not m or re.search(r"(?i)\b(invoice|issue|tarikh invois)\b", ln.text):
+            continue
+        other.add(i)
+        label = set(m.group(0).lower().split())
+        ws = [w for w in ln.words if w.text.lower().strip(":") in label]
+        if ws:
+            spans.append((min(w.x for w in ws), max(w.right for w in ws), ln.bottom, ln.height))
+    # …and the value printed UNDER such a heading in a table-like header row
+    # ("DELIVERY DATE | REQUESTED BY" over "04/28/2017 | Patrick Smith"). Found
+    # by position, because column regrouping can move it away from the heading.
+    for i, ln in enumerate(result.lines):
+        for x0, x1, bottom, h in spans:
+            if bottom - 2 <= ln.top <= bottom + 3 * h:
+                ws = [w for w in ln.words if re.search(r"\d", w.text) and w.right > x0 - h and w.x < x1 + h]
+                if ws:
+                    other.add(i)
     for line, _ in _find_anchor_lines(result, ANCHORS["issue_date"]):
+        if result.lines.index(line) in other:
+            continue
         text = _unglue_datetime(line.text)
         for pat, fmts in DATE_PATTERNS:
             for raw in pat.findall(text):
@@ -287,12 +337,15 @@ def extract_date(result: OcrResult) -> FieldResult:
                 if iso:
                     candidates.append((iso, 93.0))
     if not candidates:
-        text = _unglue_datetime(result.raw_text)
-        for pat, fmts in DATE_PATTERNS:
-            for raw in pat.findall(text):
-                iso = _parse_date(raw, fmts)
-                if iso:
-                    candidates.append((iso, 65.0))
+        for i, ln in enumerate(result.lines):
+            if i in other:
+                continue
+            text = _unglue_datetime(ln.text)
+            for pat, fmts in DATE_PATTERNS:
+                for raw in pat.findall(text):
+                    iso = _parse_date(raw, fmts)
+                    if iso:
+                        candidates.append((iso, 65.0))
     if not candidates:
         return FieldResult("issue_date", None, 0, "pattern", [])
     seen: dict[str, float] = {}
@@ -392,6 +445,7 @@ def clean_name(text: str) -> str:
     name comes back with a double space in it.
     """
     out = re.sub(r"\((?=[^)]*\d)[^()]*(?:\([^()]*\)[^()]*)*\)|\[[^\]]*\d[^\]]*\]", " ", text)
+    out = re.sub(r"\s*(?:™|®|\(TM\)|\(R\)|\bTM)\s*$", "", out)      # "PLANERGY™", "PLANERGY TM"
     return re.sub(r"\s{2,}", " ", out).strip(" ,.-|")
 
 
@@ -459,7 +513,41 @@ def _emphasis_report(result: OcrResult, field_map: dict, summary, item_start: in
     }
 
 
-def extract_supplier_name(result: OcrResult, item_start: int) -> FieldResult:
+_SUPPLIER_HEADINGS = {"supplier", "vendor", "seller", "pembekal", "penjual"}
+
+
+def _supplier_from_block(head: list[Line]) -> FieldResult | None:
+    """
+    A purchase order or self-billed invoice names the seller in a block of its
+    own, under a SUPPLIER / VENDOR heading, often beside a DELIVERY ADDRESS
+    block. The letterhead at the top is then the BUYER's, so the heading is
+    better evidence than size or position.
+    """
+    for li, line in enumerate(head):
+        words = sorted(line.words, key=lambda w: w.x)
+        for k, w in enumerate(words):
+            if w.text.strip(" :").lower() not in _SUPPLIER_HEADINGS or w.text.rstrip().endswith(":"):
+                continue
+            if re.search(r"\d", line.text):
+                continue                                     # "Supplier TIN 123…" is a label, not a heading
+            gap = 3 * max(w.h, 1)
+            right = next((v.x for v in words[k + 1:] if v.x - w.right > gap), None)
+            hi = right if right is not None else float("inf")
+            for below in head[li + 1:li + 4]:
+                if below.top < w.bottom - 2:
+                    continue
+                part = [v for v in sorted(below.words, key=lambda v: v.x) if w.x - gap <= v.x < hi]
+                text = " ".join(v.text for v in part).strip()
+                if not re.search(r"[A-Za-z]{3}", text) or _RE_LABELLED.match(text):
+                    continue
+                value = name_part(text)
+                if value:
+                    return FieldResult("supplier_name", value, 88, "anchor", [value])
+                break
+    return None
+
+
+def extract_supplier_name(result: OcrResult, item_start: int, use_block: bool = True) -> FieldResult:
     if not result.lines:
         return FieldResult("supplier_name", None, 0, "position", [])
     head = result.lines[:max(item_start, 1)]
@@ -470,6 +558,10 @@ def extract_supplier_name(result: OcrResult, item_start: int) -> FieldResult:
             value = name_part(m.group(1))
             if value:
                 return FieldResult("supplier_name", value, 90, "anchor", [value])
+    if use_block:
+        block = _supplier_from_block(head)
+        if block is not None:
+            return block
     bill_to_idx = next((i for i, l in enumerate(head)
                         if "bill to" in _norm(l.text) or "kepada" in _norm(l.text)), None)
     cand_lines = head[:bill_to_idx] if bill_to_idx else head[:max(1, min(len(head), 8))]
@@ -590,6 +682,20 @@ def _person_value(tail: str) -> str:
     if m:
         v = v[:m.start()]
     return v.strip(" :,.-")
+
+
+def _buyer_or_letterhead(result: OcrResult, item_start: int, supplier: FieldResult) -> FieldResult:
+    """When the seller was named in a SUPPLIER block (a purchase order), the
+    letterhead at the top belongs to the company that issued the document:
+    the buyer."""
+    buyer = extract_buyer_name(result, item_start, supplier)
+    head = result.lines[:max(item_start, 1)]
+    if buyer.value or supplier.source != "anchor" or _supplier_from_block(head) is None:
+        return buyer
+    top = extract_supplier_name(result, item_start, use_block=False)
+    if top.value and _norm(top.value) != _norm(supplier.value or ""):
+        return FieldResult("buyer_name", top.value, 75, "position", [top.value])
+    return buyer
 
 
 def extract_buyer_name(result: OcrResult, item_start: int,
@@ -756,15 +862,41 @@ def extract_supplier_phone(result: OcrResult) -> FieldResult:
         if m:
             digits = re.sub(r"[-\s]", "", m.group(1))
             return FieldResult("supplier_phone", digits, 85, "anchor", [digits])
+    if re.search(r"\b(USA|U\.S\.A\.?|United States)\b", result.raw_text):
+        for line in result.lines:
+            if not any(k in _norm(line.text) for k in ("tel", "phone", "fax")):
+                continue
+            m = RE_US_PHONE.search(line.text)
+            if m:
+                value = "+1" + "".join(m.groups())
+                return FieldResult("supplier_phone", value, 80, "anchor", [value])
     return FieldResult("supplier_phone", None, 0, "anchor", [])
 
 
+_CURRENCY_SYMBOLS = (                      # most specific first: "S$" before "$"
+    (re.compile(r"US\$"), "USD", 85), (re.compile(r"(?<![A-Z])S\$"), "SGD", 85),
+    (re.compile(r"(?<![A-Z])A\$"), "AUD", 85), (re.compile(r"HK\$"), "HKD", 85),
+    (re.compile(r"€"), "EUR", 85), (re.compile(r"£"), "GBP", 85), (re.compile(r"[¥￥]"), "JPY", 70),
+    (re.compile(r"\$\s*\d"), "USD", 65),     # a bare $ is usually US dollars, but could be S$/A$: review
+)
+
+
 def extract_currency(result: OcrResult) -> FieldResult:
+    """
+    The currency the amounts are in. RM / MYR wins whenever it is printed;
+    otherwise an ISO code (USD, SGD …), then a symbol ($, S$, €, £).  A bare
+    "$" is read as USD below the review line, since S$ and A$ also exist.
+    """
     t = result.raw_text.upper()
-    for cur in ("USD", "SGD", "EUR", "GBP", "AUD", "JPY", "CNY", "THB", "IDR"):
-        if re.search(r"\b" + cur + r"\b", t) and "MYR" not in t and " RM" not in t:
-            return FieldResult("currency", cur, 70, "pattern", [cur])
-    return FieldResult("currency", "MYR", 90 if ("RM" in t or "MYR" in t) else 60, "default", ["MYR"])
+    if "MYR" in t or re.search(r"(?<![A-Z])RM\s*\d|\bRM\b", t):
+        return FieldResult("currency", "MYR", 90, "pattern", ["MYR"])
+    for cur in ("USD", "SGD", "EUR", "GBP", "AUD", "JPY", "CNY", "THB", "IDR", "HKD"):
+        if re.search(r"\b" + cur + r"\b", t):
+            return FieldResult("currency", cur, 85, "pattern", [cur])
+    for pat, cur, conf in _CURRENCY_SYMBOLS:
+        if pat.search(result.raw_text):
+            return FieldResult("currency", cur, conf, "pattern", [cur])
+    return FieldResult("currency", "MYR", 60, "default", ["MYR"])
 
 
 def document_context(result: OcrResult) -> dict:
@@ -1002,7 +1134,7 @@ def extract_all(result: OcrResult, already_prepared: bool = False, keep_snapshot
         extract_invoice_number(result, item_start),
         extract_date(result),
         extract_time(result),
-        extract_buyer_name(result, item_start, supplier),
+        _buyer_or_letterhead(result, item_start, supplier),
         extract_currency(result),
         extract_payment_mode(result),
         extract_supplier_phone(result),

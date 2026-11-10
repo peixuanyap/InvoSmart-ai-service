@@ -298,10 +298,15 @@ def _text_of(toks: list[Tok]) -> str:
     return " ".join(t.text for t in toks if t.kind in ("text", "uom", "index", "int", "qtydec", "percent", "taxflag"))
 
 
-def _desc_of(toks: list[Tok]) -> str:
+def _desc_of(toks: list[Tok], keep_lead: bool = False) -> str:
     """Description = the text-ish tokens (keeps sizes like 50ML, drops money/barcode
-    and a bare unit word that follows a quantity: "1.00 UNIT")."""
+    and a bare unit word that follows a quantity: "1.00 UNIT").
+
+    keep_lead: the table has no No. column, so a leading number belongs to the
+    name ("3 Tier Letter Tray") instead of being a row index."""
     parts = []
+    if keep_lead and len(toks) > 1 and toks[0].kind in ("int", "index") and toks[1].kind == "text":
+        parts.append(toks[0].text)
     for i, t in enumerate(toks):
         if t.kind == "uom" and not re.search(r"\d", t.text) and i > 0 and toks[i - 1].kind in ("int", "qtydec", "money"):
             continue
@@ -328,6 +333,7 @@ class LineItem:
     total_including_tax: float = 0.0
     unit_code: str = "C62"
     barcode: str | None = None
+    item_code: str | None = None          # the seller's own code (ITEM CODE / SKU column), kept out of the name
     printed_amount: float | None = None   # what the receipt showed in the amount column
     amount_is_net: bool | None = None
     confidence: float = 0.0
@@ -686,6 +692,53 @@ def _reference_column(header: Line | None, page_w: float) -> tuple[float, float]
     return None
 
 
+_RE_CODE_COL = re.compile(r"^(code|sku|kod|part\s*no\.?|stock\s*code)$", re.I)
+_CODE_PREFIX = {"item", "product", "stock", "part", "barang", "produk"}
+
+
+def _code_column(header: Line | None, page_w: float) -> tuple[float, float] | None:
+    """
+    x-span of an ITEM CODE / SKU column: the seller's own product code
+    ("QD2-00350"). It sits between the name and the quantity on every row;
+    read as text it would be glued onto the item's name.
+    """
+    if header is None:
+        return None
+    words = sorted(header.words, key=lambda w: w.x)
+    for i, w in enumerate(words):
+        if not _RE_CODE_COL.match(w.text.strip(" :.")):
+            continue
+        lo = w.x
+        prev = words[i - 1] if i else None
+        if prev is not None and prev.text.strip(" :.").lower() in _CODE_PREFIX \
+                and w.x - prev.right < 0.03 * page_w:
+            lo = prev.x                                   # "ITEM CODE" is one column under two words
+        hi = words[i + 1].x if i + 1 < len(words) else page_w
+        return (lo - 0.01 * page_w, hi - 0.01 * page_w)
+    return None
+
+
+def _has_index_column(region: list[Line]) -> bool:
+    """Does the table number its rows (a No. column)? Only then is a leading
+    number on an item row an index. Rows numbered 1, 2, 3 … (on the name line
+    or the number line) or most rows starting with a number say yes; "3 Tier
+    Letter Tray" among unnumbered rows says no."""
+    numbered, n_rows = [], 0
+    for ln in region:
+        tk = tokenize(ln)
+        has_money = any(t.kind == "money" for t in tk)
+        lead = bool(tk) and tk[0].kind in ("int", "index") and len(tk) > 1 and tk[1].kind in ("text", "uom")
+        if has_money:
+            n_rows += 1
+        if lead:
+            numbered.append(int(tk[0].value or 0))
+    if not numbered:
+        return True                      # nothing to decide: the old behaviour
+    if numbered[:3] == list(range(numbered[0], numbered[0] + len(numbered[:3]))) and len(numbered) >= 2:
+        return True                      # 1, 2, 3 …
+    return len(numbered) > max(1, n_rows // 2)
+
+
 def _header_words_near(header: Line, x: float, tol: float) -> set[str]:
     return {re.sub(r"[^a-z%/]", "", w.text.lower()) for w in header.words if abs(w.cx - x) <= tol}
 
@@ -928,6 +981,8 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
     desc_limit = (sorted(num_lefts)[len(num_lefts) // 2] - 0.02 * page_w) if num_lefts else None
     credit = _credit_column(header, page_w)
     ref_span = _reference_column(header, page_w)
+    code_span = _code_column(header, page_w)
+    keep_lead = not _has_index_column(region)
     last_row_was_item = False
 
     items: list[LineItem] = []
@@ -990,6 +1045,7 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
         _buf_len, _pend = len(buffer), pending
         _last = items[-1] if items else None
         _snap = _item_state(_last)
+        row_code = None
         try:
             text = ln.text.strip()
             if not text:
@@ -997,6 +1053,13 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
             if any(p.search(text) for p in NON_ITEM):
                 continue
             toks = tokenize(ln)
+            if code_span:
+                in_code = [t for t in toks if t.kind != "money" and code_span[0] <= t.x < code_span[1]]
+                if in_code:
+                    row_code = " ".join(t.text for t in in_code)
+                    toks = [t for t in toks if t not in in_code]
+                    if not toks:
+                        continue
             if ref_span:
                 # Text under a REFERENCE column is a booking note or a guest
                 # name ("Guest Name #4407=>…"), not part of the item name.
@@ -1006,7 +1069,7 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
             kinds = [t.kind for t in toks]
             has_text = "text" in kinds
             moneys = [t for t in toks if t.kind == "money"]
-            desc_text = _desc_of(toks)
+            desc_text = _desc_of(toks, keep_lead)
             mod = _modifier_kind(desc_text) if has_text else None
             # An UNLABELLED promotion row: the amount-column value is negative and
             # there is no quantity column ("2ND @ RM0.10  -22.80", "PWP @ 20% SEP26  -4.50").
@@ -1145,6 +1208,8 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
                     owned.extend(buf_idx)
                     buf_idx = []
                 items[-1].source_lines = sorted(set(owned))
+                if row_code and not items[-1].item_code:
+                    items[-1].item_code = row_code
             elif pending is not None and pending is not _pend:
                 pend_idx = idx
             elif len(buffer) > (0 if len(unparsed) > _n_unp else _buf_len):
