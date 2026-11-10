@@ -38,6 +38,29 @@ def normalise_box(box, width: int, height: int) -> list[int]:
     return [c(1000 * x0 / w), c(1000 * y0 / h), c(1000 * x1 / w), c(1000 * y1 / h)]
 
 
+def load_tokenizer(path):
+    """
+    The tokenizer for a LiLT checkpoint, usable on words + our own boxes.
+
+    LiLT's published tokenizer config names LayoutLMv3's tokenizer, which
+    refuses to tokenize without boxes passed in its own format (transformers
+    5: "You must provide corresponding bounding boxes"). LiLT-RoBERTa's
+    vocabulary IS RoBERTa's, and `encode` below gives every sub-token its
+    word's box itself, so the plain RoBERTa tokenizer on the same vocabulary
+    files is exactly right. Anything else (LayoutLM, the --smoke tokenizer, a
+    model saved by kie/train.py) loads as it is.
+    """
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(path, add_prefix_space=True)
+    if "LayoutLMv3" in type(tok).__name__ or "LayoutXLM" in type(tok).__name__:
+        try:
+            from transformers import RobertaTokenizerFast as Roberta
+        except ImportError:                                    # transformers 5 merged slow/fast
+            from transformers import RobertaTokenizer as Roberta
+        tok = Roberta.from_pretrained(path, add_prefix_space=True)
+    return tok
+
+
 def encode(tokenizer, words: list[str], boxes: list[list[int]], word_labels: list[int] | None = None,
            max_len: int = MAX_LEN, stride: int = STRIDE) -> list[dict]:
     """
@@ -98,9 +121,9 @@ def aggregate(windows: list[dict], window_logits, n_words: int):
 class KIEModel:
     def __init__(self, model_dir: Path):
         import torch
-        from transformers import AutoModelForTokenClassification, AutoTokenizer
+        from transformers import AutoModelForTokenClassification
         self.dir = Path(model_dir)
-        self.tokenizer = AutoTokenizer.from_pretrained(self.dir, add_prefix_space=True)
+        self.tokenizer = load_tokenizer(self.dir)
         self.model = AutoModelForTokenClassification.from_pretrained(self.dir).eval()
         self.id2label = {int(k): v for k, v in self.model.config.id2label.items()}
         meta = self.dir / "kie_meta.json"

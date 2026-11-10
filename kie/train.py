@@ -38,7 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from app.kie_model import aggregate, encode, normalise_box  # noqa: E402
+from app.kie_model import aggregate, encode, load_tokenizer, normalise_box  # noqa: E402
 from kie.schema import ID2LABEL, LABEL2ID, LABELS, entity_of, load_records, spans  # noqa: E402
 
 
@@ -151,7 +151,7 @@ def main() -> None:
 
     import numpy as np
     import torch
-    from transformers import AutoModelForTokenClassification, AutoTokenizer, get_linear_schedule_with_warmup
+    from transformers import AutoModelForTokenClassification, get_linear_schedule_with_warmup
 
     random.seed(args.seed)
     np.random.seed(args.seed)
@@ -178,7 +178,7 @@ def main() -> None:
         tokenizer, model = build_smoke_model(train_recs + val_recs, Path(args.out), args.scratch_hidden,
                                              args.scratch_layers)
     else:
-        tokenizer = AutoTokenizer.from_pretrained(args.model, add_prefix_space=True)
+        tokenizer = load_tokenizer(args.model)
         model = AutoModelForTokenClassification.from_pretrained(
             args.model, num_labels=len(LABELS), id2label=ID2LABEL, label2id=LABEL2ID)
     model.to(device)

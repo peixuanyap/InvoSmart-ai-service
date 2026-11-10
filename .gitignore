@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 venv/
 *_comparison.png
+ls-venv/
 
 # ── Real receipts ────────────────────────────────────────────────────────────
 # Real invoices carry personal data: customer names, addresses, membership and

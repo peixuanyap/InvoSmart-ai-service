@@ -202,3 +202,37 @@ def test_training_smoke(tmp_path):
     preds = m.predict_words([w.text for w in words], [[w.x, w.y, w.right, w.bottom] for w in words],
                             800, r.page_height)
     assert len(preds) == len(words) and all(lab in LABELS for lab, _ in preds)
+
+
+def _has_transformers():
+    try:
+        import tokenizers  # noqa: F401
+        import transformers  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(not _has_transformers(), reason="transformers not installed")
+def test_lilt_tokenizer_config_naming_layoutlmv3_still_encodes(tmp_path):
+    """LiLT's hub config names LayoutLMv3's tokenizer, which refuses words
+    without its own boxes ("You must provide corresponding bounding boxes").
+    load_tokenizer must fall back to RoBERTa on the same vocabulary."""
+    from tokenizers import ByteLevelBPETokenizer, processors
+    tk = ByteLevelBPETokenizer(add_prefix_space=True)
+    tk.train_from_iterator(["TOTAL PAYABLE RM 45.50", "KEDAI MAJU SDN BHD"] * 50, vocab_size=300,
+                           special_tokens=["<s>", "<pad>", "</s>", "<unk>", "<mask>"])
+    tk._tokenizer.post_processor = processors.RobertaProcessing(
+        ("</s>", tk.token_to_id("</s>")), ("<s>", tk.token_to_id("<s>")), add_prefix_space=True)
+    tk.save_model(str(tmp_path))
+    tk.save(str(tmp_path / "tokenizer.json"))
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({
+        "tokenizer_class": "LayoutLMv3Tokenizer", "model_max_length": 512, "bos_token": "<s>",
+        "eos_token": "</s>", "cls_token": "<s>", "sep_token": "</s>", "pad_token": "<pad>",
+        "unk_token": "<unk>", "mask_token": "<mask>", "add_prefix_space": True}))
+    tok = kie_model.load_tokenizer(tmp_path)
+    assert "LayoutLMv3" not in type(tok).__name__
+    wins = kie_model.encode(tok, ["TOTAL", "PAYABLE", "45.50"], [[0, 0, 9, 9], [10, 0, 19, 9], [20, 0, 29, 9]],
+                            [1, 2, 3])
+    assert len(wins) == 1 and wins[0]["bbox"][0] == kie_model.CLS_BOX
+    assert [l for l in wins[0]["labels"] if l != -100] == [1, 2, 3]

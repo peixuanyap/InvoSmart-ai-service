@@ -40,8 +40,10 @@ def main() -> None:
     args = ap.parse_args()
 
     import torch
-    from transformers import AutoModelForTokenClassification, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(args.model, add_prefix_space=True)
+    from transformers import AutoModelForTokenClassification
+
+    from app.kie_model import load_tokenizer
+    tok = load_tokenizer(args.model)
     model = AutoModelForTokenClassification.from_pretrained(args.model)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model.to(device)
