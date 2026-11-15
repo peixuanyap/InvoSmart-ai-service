@@ -1,0 +1,358 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>InvoSmart review</title>
+<style>
+  :root { --ink:#1f2933; --muted:#6b7480; --line:#d9dde3; --bg:#f6f7f9; --card:#fff; --accent:#872A35;
+          --ok:#1e7a46; --warn:#a86b00; --bad:#b42318; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; color:var(--ink); background:var(--bg); }
+  header { display:flex; flex-wrap:wrap; gap:10px; align-items:center; padding:12px 16px; background:#232F38; color:#fff; }
+  header h1 { font-size:16px; font-weight:600; margin:0 12px 0 0; }
+  header input[type=file] { color:#fff; }
+  button { font:inherit; border:1px solid var(--line); background:#fff; color:var(--ink); border-radius:6px;
+           padding:6px 12px; cursor:pointer; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  #status { font-size:13px; opacity:.9; }
+  #banner { margin:12px 16px 0; padding:10px 12px; border-radius:8px; background:#eef4ff; border:1px solid #c9dbff; display:none; }
+  #banner.learned { background:#eaf7ef; border-color:#b8e3c8; }
+  main { display:grid; grid-template-columns: minmax(0, 1.1fr) minmax(380px, 0.9fr); gap:16px; padding:16px; }
+  @media (max-width: 900px) { main { grid-template-columns: 1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px; }
+  #pageWrap { position:relative; overflow:auto; max-height: calc(100vh - 140px); }
+  /* The boxes sit in #pageInner, which is exactly as tall as the image, so they
+     scroll with it. (Sized to #pageWrap, they were squeezed into its visible part.) */
+  #pageInner { position:relative; }
+  #pageWrap img { display:block; width:100%; height:auto; user-select:none; -webkit-user-drag:none; }
+  #overlay { position:absolute; left:0; top:0; width:100%; height:100%; cursor:crosshair; }
+  #overlay rect.word { fill: transparent; stroke: rgba(80,90,100,.35); stroke-width:1; vector-effect:non-scaling-stroke; }
+  #overlay rect.word:hover { fill: rgba(135,42,53,.12); }
+  #overlay rect.taken { fill-opacity:.18; stroke-width:1.5; }
+  #overlay rect.active { fill: rgba(135,42,53,.32) !important; stroke: var(--accent) !important; stroke-width:2.5; }
+  #overlay rect.band { fill: rgba(135,42,53,.1); stroke: var(--accent); stroke-dasharray: 4 3; vector-effect:non-scaling-stroke; }
+  .side { padding:12px 14px; max-height: calc(100vh - 140px); overflow:auto; }
+  .hint { color:var(--muted); font-size:12.5px; margin:0 0 10px; }
+  h2 { font-size:14px; margin:14px 0 6px; }
+  .row { display:grid; grid-template-columns: 120px 1fr auto auto; gap:6px; align-items:center; padding:4px 6px;
+         border-radius:6px; border:1px solid transparent; }
+  .row.active { border-color: var(--accent); background:#fbf3f4; }
+  .row label { font-size:12.5px; color:var(--muted); }
+  .row input, td input { width:100%; font:inherit; padding:4px 6px; border:1px solid var(--line); border-radius:5px; }
+  .row input.changed, td input.changed { border-color: var(--accent); background:#fff8f8; }
+  .badge { font-size:11.5px; padding:1px 6px; border-radius:10px; white-space:nowrap; }
+  .b-ok { background:#e5f4ea; color:var(--ok); } .b-warn { background:#fdf1dc; color:var(--warn); }
+  .b-bad { background:#fdeaea; color:var(--bad); } .b-none { background:#eef0f2; color:var(--muted); }
+  .pick { padding:3px 8px; font-size:12px; }
+  .pick.on { background:var(--accent); color:#fff; border-color:var(--accent); }
+  table { width:100%; border-collapse:collapse; font-size:12.5px; }
+  td, th { padding:3px; border-bottom:1px solid var(--line); vertical-align:middle; }
+  th { text-align:left; color:var(--muted); font-weight:500; }
+  td.active input { border-color:var(--accent); box-shadow:0 0 0 2px rgba(135,42,53,.2); }
+  #result { white-space:pre-wrap; font:12px/1.4 ui-monospace, Consolas, monospace; background:#f3f4f6; border-radius:8px;
+            padding:8px; margin-top:8px; display:none; }
+  .actions { display:flex; gap:8px; margin:14px 0 4px; flex-wrap:wrap; }
+  .sw { display:inline-block; width:10px; height:10px; border-radius:2px; margin-right:4px; vertical-align:middle; }
+</style>
+</head>
+<body>
+<header>
+  <h1>InvoSmart review</h1>
+  <input type="file" id="file" accept="image/*,application/pdf">
+  <button class="primary" id="read">Read receipt</button>
+  <span id="status">Choose a receipt, photo, screenshot or PDF.</span>
+</header>
+<div id="banner"></div>
+<main>
+  <section class="card"><div id="pageWrap"><div id="pageInner"><img id="img" alt=""><svg id="overlay" preserveAspectRatio="none"></svg></div></div></section>
+  <section class="card side">
+    <p class="hint">To correct a value: click <b>Point</b> on its row (or click into it), then click the words on the
+      receipt, or drag a box around them. Click a highlighted word again to remove it. Typing is allowed for values
+      not printed on the receipt. Then <b>Save corrections</b>, and read the next receipt of this layout.</p>
+    <div id="fields"></div>
+    <h2>Line items</h2>
+    <div style="overflow:auto"><table id="items"></table></div>
+    <div class="actions">
+      <button class="primary" id="save" disabled>Save corrections</button>
+      <button id="learned">What has been learned</button>
+    </div>
+    <div id="result"></div>
+  </section>
+</main>
+<script>
+const FIELDS = [
+  ["supplier_name", "Supplier"], ["registration_no", "Registration no."], ["sst", "SST no."], ["tin", "TIN"],
+  ["supplier_phone", "Supplier phone"], ["supplier_address", "Supplier address"],
+  ["buyer_name", "Buyer"], ["buyer_phone", "Buyer phone"], ["buyer_address", "Buyer address"],
+  ["shipping_name", "Ship to"], ["shipping_address", "Shipping address"],
+  ["invoice_number", "Invoice no."],
+  ["issue_date", "Date"], ["issue_time", "Time"], ["currency", "Currency"], ["payment_mode", "Payment mode"],
+  ["subtotal", "Subtotal"], ["discount_amount", "Discount"], ["charge_amount", "Charge / fee"],
+  ["total_tax_amount", "Tax"], ["rounding_amount", "Rounding"], ["total_payable", "Total payable"],
+];
+const PARTS = [["description", "Description"], ["item_code", "Code"], ["quantity", "Qty"],
+               ["unit_price", "Price"], ["total_excluding_tax", "Amount"]];
+const COLORS = ["#d9480f","#1971c2","#2b8a3e","#ae3ec9","#e67700","#0c8599","#c2255c","#5f3dc4","#087f5b",
+                "#a61e4d","#364fc7","#5c940d","#862e9c","#1864ab","#d6336c","#2f9e44","#b42318"];
+let data = null, state = null, active = null, scale = 1;
+const $ = id => document.getElementById(id);
+const svgNS = "http://www.w3.org/2000/svg";
+
+function badge(f) {
+  if (!f || f.value == null || f.value === "") return '<span class="badge b-none">—</span>';
+  const c = Math.round(f.confidence || 0), cls = c >= 90 ? "b-ok" : c >= 75 ? "b-warn" : "b-bad";
+  return `<span class="badge ${cls}" title="source: ${f.source}">${c}% · ${f.source}</span>`;
+}
+function wordsText(ids, key) {
+  const ws = ids.slice().sort((a,b)=>a-b).map(i => data.page.words[i]);
+  if (!(key || "").endsWith("_address")) return ws.map(w => w[0]).join(" ");
+  // an address: one part per printed line, joined with ", " as the service joins them
+  const lines = [];
+  for (const w of ws) {
+    const last = lines[lines.length - 1];
+    if (last && Math.abs(w[2] - last.y) < 0.6 * (w[4] - w[2])) last.t.push(w[0]);
+    else lines.push({y: w[2], t: [w[0]]});
+  }
+  return lines.map(l => l.t.join(" ").replace(/,\s*$/, "")).join(", ");
+}
+function colorOf(key) { const i = FIELDS.findIndex(f => f[0] === key); return COLORS[(i < 0 ? 0 : i) % COLORS.length]; }
+
+$("read").onclick = async () => {
+  const f = $("file").files[0];
+  if (!f) { $("status").textContent = "Choose a file first."; return; }
+  $("status").textContent = "Reading… (a photo takes a few seconds)";
+  $("read").disabled = true; $("save").disabled = true; $("result").style.display = "none";
+  try {
+    const fd = new FormData(); fd.append("file", f);
+    const r = await fetch("/extract?page=true", { method: "POST", body: fd });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || r.statusText);
+    if (!j.accepted) throw new Error((j.readiness && j.readiness.headline) || "Rejected by the quality check");
+    data = j; init(); render();
+    $("status").textContent = `Read ${j.page.words.length} words · readiness ${j.readiness.score}`;
+    $("save").disabled = false;
+  } catch (e) { $("status").textContent = "Error: " + e.message; }
+  $("read").disabled = false;
+};
+
+function init() {
+  const fw = data.page.field_words || {}, iw = data.page.item_words || [];
+  state = { fields: {}, items: [] };
+  for (const [k] of FIELDS) {
+    const f = data.fields[k] || {};
+    state.fields[k] = { orig: f.value ?? "", value: f.value ?? "", words: (fw[k] || []).slice(), pointed: false };
+  }
+  data.items.forEach((it, n) => {
+    const w = iw[n] || {}, row = { orig: {}, value: {}, words: {}, pointed: {} };
+    for (const [p] of PARTS) {
+      const v = it[p] == null ? "" : String(it[p]);
+      row.orig[p] = v; row.value[p] = v; row.words[p] = (w[p] || []).slice(); row.pointed[p] = false;
+    }
+    state.items.push(row);
+  });
+  const L = data.learning || {}, b = $("banner");
+  if (L.template) {
+    const how = { id: "its registration / SST / TIN", name: "the supplier name", layout: "its layout (fixed words)" }[L.template];
+    const used = [...(L.template_fields || []), ...(L.labels_applied || []).map(x => `"${x}"`)];
+    b.className = "learned"; b.style.display = "block";
+    b.innerHTML = `<b>Learned layout recognised</b> by ${how}. Applied: ${used.length ? used.join(", ") : "nothing needed changing"}.`;
+  } else {
+    b.className = ""; b.style.display = "block";
+    b.textContent = "New layout: nothing learned for it yet. Correct what is wrong and save; the next receipt with this layout uses what you teach now.";
+  }
+  active = null;
+  $("img").src = data.page.image;
+  scale = data.page.image_scale || 1;
+}
+
+function targetOf(a) { return !a ? null : a.type === "field" ? state.fields[a.key] : state.items[a.idx]; }
+function activeIds() {
+  if (!active) return [];
+  return active.type === "field" ? state.fields[active.key].words : state.items[active.idx].words[active.part];
+}
+
+function render() { renderFields(); renderItems(); renderOverlay(); }
+function isActive(a) {
+  return !!active && !!a && active.type === a.type && active.key === a.key && active.idx === a.idx && active.part === a.part;
+}
+function refreshActive() {
+  document.querySelectorAll("[data-target]").forEach(el => {
+    const a = JSON.parse(el.dataset.target), on = isActive(a);
+    el.classList.toggle("active", on);
+    const b = el.querySelector("button.pick"); if (b) b.classList.toggle("on", on);
+  });
+  renderOverlay();
+}
+function setActive(a) { active = a; refreshActive(); }
+
+
+function renderFields() {
+  const el = $("fields"); el.innerHTML = "";
+  for (const [k, label] of FIELDS) {
+    const s = state.fields[k], f = data.fields[k];
+    const row = document.createElement("div");
+    const tgt = { type: "field", key: k };
+    row.dataset.target = JSON.stringify(tgt);
+    row.className = "row" + (isActive(tgt) ? " active" : "");
+    row.innerHTML = `<label><span class="sw" style="background:${colorOf(k)}"></span>${label}</label>
+      <input value="${(s.value ?? "").toString().replace(/"/g, "&quot;")}" class="${s.value !== s.orig ? "changed" : ""}">
+      ${badge(f)}<button class="pick ${active && active.type==="field" && active.key===k ? "on":""}">Point</button>`;
+    const inp = row.querySelector("input");
+    inp.id = "in-field-" + k;
+    inp.onfocus = () => { if (!isActive(tgt)) setActive(tgt); };
+    inp.oninput = () => { s.value = inp.value; inp.classList.toggle("changed", s.value !== s.orig); };
+    row.querySelector("button").onclick = () => setActive(isActive(tgt) ? null : tgt);
+    el.appendChild(row);
+  }
+}
+
+function renderItems() {
+  const t = $("items");
+  t.innerHTML = "<tr>" + PARTS.map(p => `<th>${p[1]}</th>`).join("") + "<th></th></tr>";
+  state.items.forEach((row, n) => {
+    const tr = document.createElement("tr");
+    if (row.removed) tr.style.opacity = .35;
+    for (const [p] of PARTS) {
+      const td = document.createElement("td");
+      const tgt = { type: "item", idx: n, part: p };
+      td.dataset.target = JSON.stringify(tgt);
+      if (isActive(tgt)) td.className = "active";
+      const inp = document.createElement("input");
+      inp.id = `in-item-${n}-${p}`;
+      inp.value = row.value[p]; inp.title = "Click, then point at the words on the receipt";
+      if (row.value[p] !== row.orig[p]) inp.className = "changed";
+      inp.onfocus = () => { if (!isActive(tgt)) setActive(tgt); };
+      inp.oninput = () => { row.value[p] = inp.value; inp.classList.toggle("changed", inp.value !== row.orig[p]); };
+      td.appendChild(inp); tr.appendChild(td);
+    }
+    const tdx = document.createElement("td"), bx = document.createElement("button");
+    bx.className = "pick"; bx.textContent = row.removed ? "Undo" : "Not an item";
+    bx.title = "This row is not a line item (e.g. a total read as an item)";
+    bx.onclick = () => { row.removed = !row.removed; renderItems(); };
+    tdx.appendChild(bx); tr.appendChild(tdx);
+    t.appendChild(tr);
+  });
+}
+
+function renderOverlay() {
+  const svg = $("overlay"), img = $("img");
+  const W = img.naturalWidth || 1, H = img.naturalHeight || 1;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  svg.innerHTML = "";
+  const owner = {};
+  for (const [k] of FIELDS) for (const i of state.fields[k].words) owner[i] = colorOf(k);
+  state.items.forEach(r => PARTS.forEach(([p], j) => (r.words[p] || []).forEach(i => owner[i] = owner[i] || "#555")));
+  const act = new Set(activeIds());
+  data.page.words.forEach(([t, x0, y0, x1, y1], i) => {
+    const r = document.createElementNS(svgNS, "rect");
+    r.setAttribute("x", x0 * scale); r.setAttribute("y", y0 * scale);
+    r.setAttribute("width", Math.max(1, (x1 - x0) * scale)); r.setAttribute("height", Math.max(1, (y1 - y0) * scale));
+    r.setAttribute("class", "word" + (owner[i] ? " taken" : "") + (act.has(i) ? " active" : ""));
+    if (owner[i] && !act.has(i)) { r.style.fill = owner[i]; r.style.stroke = owner[i]; }
+    r.dataset.i = i;
+    const tt = document.createElementNS(svgNS, "title"); tt.textContent = t; r.appendChild(tt);
+    svg.appendChild(r);
+  });
+}
+$("img").onload = renderOverlay;
+
+function setWords(ids) {
+  if (!active) return;
+  const text = wordsText(ids, active.type === "field" ? active.key : "");
+  let inp, orig, val;
+  if (active.type === "field") {
+    const s = state.fields[active.key]; s.words = ids; s.pointed = true; s.value = text;
+    inp = $("in-field-" + active.key); orig = s.orig; val = s.value;
+  } else {
+    const r = state.items[active.idx]; r.words[active.part] = ids; r.pointed[active.part] = true;
+    r.value[active.part] = ["quantity", "unit_price", "total_excluding_tax"].includes(active.part)
+      ? text.replace(/[^0-9.,-]/g, "").replace(/,(?=\d{3}\b)/g, "") : text;
+    inp = $(`in-item-${active.idx}-${active.part}`); orig = r.orig[active.part]; val = r.value[active.part];
+  }
+  if (inp) { inp.value = val; inp.classList.toggle("changed", val !== orig); }
+  renderOverlay();
+}
+
+let drag = null;
+function svgPoint(ev) {
+  const svg = $("overlay"), p = svg.createSVGPoint(); p.x = ev.clientX; p.y = ev.clientY;
+  return p.matrixTransform(svg.getScreenCTM().inverse());
+}
+$("overlay").addEventListener("mousedown", ev => {
+  if (!active || !data) return;
+  drag = { a: svgPoint(ev), moved: false, target: ev.target };
+});
+$("overlay").addEventListener("mousemove", ev => {
+  if (!drag) return;
+  const b = svgPoint(ev);
+  if (Math.abs(b.x - drag.a.x) + Math.abs(b.y - drag.a.y) < 6) return;
+  drag.moved = true;
+  let band = $("overlay").querySelector("rect.band");
+  if (!band) { band = document.createElementNS(svgNS, "rect"); band.setAttribute("class", "band"); $("overlay").appendChild(band); }
+  band.setAttribute("x", Math.min(drag.a.x, b.x)); band.setAttribute("y", Math.min(drag.a.y, b.y));
+  band.setAttribute("width", Math.abs(b.x - drag.a.x)); band.setAttribute("height", Math.abs(b.y - drag.a.y));
+});
+window.addEventListener("mouseup", ev => {
+  if (!drag) return;
+  const d = drag; drag = null;
+  if (d.moved) {
+    const b = svgPoint(ev);
+    const x0 = Math.min(d.a.x, b.x) / scale, x1 = Math.max(d.a.x, b.x) / scale;
+    const y0 = Math.min(d.a.y, b.y) / scale, y1 = Math.max(d.a.y, b.y) / scale;
+    const hit = [];
+    data.page.words.forEach(([t, wx0, wy0, wx1, wy1], i) => {
+      const cx = (wx0 + wx1) / 2, cy = (wy0 + wy1) / 2;
+      if (cx >= x0 && cx <= x1 && cy >= y0 && cy <= y1) hit.push(i);
+    });
+    const cur = new Set(activeIds()); hit.forEach(i => cur.add(i));
+    setWords([...cur]);
+  } else if (d.target && d.target.dataset && d.target.dataset.i !== undefined) {
+    const i = +d.target.dataset.i, cur = new Set(activeIds());
+    cur.has(i) ? cur.delete(i) : cur.add(i);
+    setWords([...cur]);
+  }
+});
+
+$("save").onclick = async () => {
+  const fields = {};
+  for (const [k] of FIELDS) {
+    const s = state.fields[k];
+    const changed = (s.value ?? "") !== (s.orig ?? "");
+    if (!changed && !s.orig && !s.words.length) continue;
+    fields[k] = { extracted: s.orig || null, corrected: changed ? (s.value || null) : null };
+    if (s.words.length) fields[k].words = s.words.slice().sort((a, b) => a - b);
+  }
+  const items = state.items.map((r, n) => {
+    const it = data.items[n] || {}, words = {};
+    for (const [p] of PARTS) if ((r.words[p] || []).length) words[p] = r.words[p].slice().sort((a, b) => a - b);
+    return { description: it.description, corrected_description: r.value.description !== r.orig.description ? r.value.description : null,
+             extracted_code: it.classification_code || null, corrected_code: it.classification_code || null, words,
+             removed: !!r.removed };
+  }).filter(x => !x.removed);
+  const body = { extraction_id: data.extraction_id, supplier_name: state.fields.supplier_name.value || null, fields, items };
+  $("save").disabled = true;
+  try {
+    const r = await fetch("/corrections", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.detail || r.statusText);
+    const L = j.layout_learned || {};
+    const lines = [`Saved. Layout learning: ${j.layout_learning}.`];
+    if ((L.fields || []).length) lines.push("Fields: " + L.fields.map(f => `${f.field} (${f.rel}${f.anchor ? ' "' + f.anchor + '"' : ""}${f.pointed ? ", pointed" : ""})`).join(", "));
+    if ((L.labels || []).length) lines.push("Bill labels: " + L.labels.map(l => `"${l.label}" = ${l.family}`).join(", "));
+    if ((L.columns || []).length) lines.push("Item columns: " + L.columns.map(c => `${c.part} under "${c.column}"`).join(", "));
+    if (L.training_record) lines.push("Training record for the layout model: " + L.training_record);
+    lines.push("\nNow read the next receipt with this layout to see it applied.");
+    $("result").textContent = lines.join("\n"); $("result").style.display = "block";
+    $("status").textContent = "Saved.";
+  } catch (e) { $("status").textContent = "Save failed: " + e.message; $("save").disabled = false; }
+};
+
+$("learned").onclick = async () => {
+  const j = await (await fetch("/learning/labels")).json();
+  $("result").textContent = JSON.stringify(j.suppliers, null, 1); $("result").style.display = "block";
+};
+</script>
+</body>
+</html>

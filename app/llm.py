@@ -14,9 +14,17 @@ Why it can never put an invented value on an invoice:
   1. Ollama is asked for JSON in a fixed schema (`format`), temperature 0.
   2. Every value it returns must be FOUND ON THE PAGE (the OCR text): a name
      or number the receipt does not print is rejected and reported, not used.
-  3. It only FILLS a field the rules left empty (confidence 70, source "llm",
-     below the 75 review line, so the review screen always flags it), or
-     CONFIRMS one (+5 confidence). It never overwrites a value the rules read.
+  3. Its confidence comes from EVIDENCE ON THE PAGE, not from the LLM (Ollama
+     reports no reliable probability). Evidence = the value is printed next to
+     a label for that field ("PO No:", "Date:", a SUPPLIER heading, a legal
+     suffix such as SDN BHD):
+        agrees with the rules                     rules' confidence + 5
+        rules empty, printed WITH a label         filled at 80 (quick check)
+        rules empty, printed, no label            filled at 70 (must check)
+        rules UNSURE (< 75), LLM differs, printed
+          WITH a label                            REPLACES the rules' value at 78;
+                                                  the rules' value stays a candidate
+        rules sure (>= 75), LLM differs           rules kept; LLM value is a candidate
   4. Money is decided by the arithmetic checks, never by the LLM. If it reads
      a different total that IS printed on the page, that becomes a failed
      check ("llm_agrees_total_payable") and the receipt goes to review.
@@ -28,9 +36,24 @@ Settings (environment variables):
     LLM_TIMEOUT   seconds per receipt (default 90; a 3B model on CPU takes 5-30 s)
     LLM_MODE      "fallback" (default): only when a field is missing, unsure or
                   a check failed;  "always": every receipt (slower; for testing)
+    LLM_MAX_PAGES how many page pictures a vision model gets (default 3: the
+                  first pages and the last, where the totals are)
+    LLM_VISION    "auto" (default): send the PAGE IMAGE as well as the OCR text
+                  when the model can see (Ollama reports the "vision"
+                  capability: llama3.2-vision, gemma3, qwen2.5vl, llava …);
+                  "1" always send it; "0" text only.
+
+Text or image?  "llama3.2" is a TEXT model: it cannot receive a picture, so it
+is given the OCR lines. A VISION model also gets the picture, which lets it use
+what the text loses: where things sit, what is large or bold, which block is
+the seller's. The OCR text is still sent, and rule 2 above still holds: a
+value the model reads off the picture is used only if the OCR also found it on
+the page. The picture improves WHICH printed text is chosen for a field; it
+never lets the model put text on the invoice that nothing else can confirm.
 """
 from __future__ import annotations
 
+import base64
 import json
 import logging
 import os
@@ -53,13 +76,45 @@ TEXT_FIELDS = {
     "issue_date": "date of the invoice, as YYYY-MM-DD",
     "issue_time": "time of the invoice, as HH:MM (24-hour)",
     "buyer_name": "customer / buyer name, only if printed (null on most shop receipts)",
+    "buyer_phone": "customer / buyer's phone number, only if printed in the buyer's block",
+    "supplier_address": "seller's postal address, every line, joined with ', '",
+    "buyer_address": "customer / buyer's postal address (the 'Bill to' block), joined with ', '; null if none",
+    "shipping_name": "name of the person or company the goods are shipped / delivered to; null if no such block",
+    "shipping_address": "shipping / delivery address ('Ship to', 'Deliver to'), joined with ', '; null if none",
 }
+ADDRESS_FIELDS = ("supplier_address", "buyer_address", "shipping_address")
+
+# One value, one field: a value the rules read as the BUYER's is never filled
+# in, by the layout model or the LLM, as the SELLER's (and the reverse). A
+# template invoice prints the customer's phone and name near the top, where a
+# model trained on shop receipts expects the shop's.
+SIBLINGS = {"supplier_phone": ("buyer_phone",), "buyer_phone": ("supplier_phone",),
+            "supplier_name": ("buyer_name", "shipping_name"), "buyer_name": ("supplier_name",),
+            "shipping_name": ("supplier_name",)}
+_BLANK = {"", "null", "none", "n/a", "na", "nil", "-", "--", "unknown", "not printed", "not available"}
+
+
+def blank(v) -> bool:
+    """An answer that means "nothing": None, "", or the WORD "null" (a model
+    sometimes writes it as text instead of returning an empty value)."""
+    return v is None or (isinstance(v, str) and v.strip().lower() in _BLANK)
+
+
+def owned_by_other(field: str, value: str, field_map: dict) -> str | None:
+    """The sibling field that already holds this value, or None."""
+    for other in SIBLINGS.get(field, ()):
+        f = field_map.get(other)
+        if f is not None and f.value and _alnum(f.value) == _alnum(value):
+            return other
+    return None
 MONEY_FIELDS = {
     "total_payable": "final amount payable / grand total, a number like 45.50",
     "subtotal": "subtotal before tax and discounts, a number",
     "total_tax_amount": "total tax (SST / service tax) charged, a number",
 }
-FILL_CONF = 70.0          # below readiness' 75 line: an LLM fill is always reviewed
+FILL_CONF = 70.0          # printed, no supporting label: below the 75 review line, always checked
+FILL_LABELLED_CONF = 80.0  # printed beside a label for that field: a quick check
+REPLACE_CONF = 78.0        # replaced an unsure rules value, with label evidence
 MONEY_FILL_CONF = 60.0
 AGREE_BONUS = 5.0
 UNSURE_BELOW = 75.0
@@ -74,6 +129,65 @@ SYSTEM_PROMPT = (
     "marketplace or payment platform mentioned in the footer. Amounts are plain numbers without "
     "currency (45.50)."
 )
+
+
+VISION_PROMPT = (
+    "You read Malaysian and international receipts and invoices for e-invoicing. You are given a "
+    "PICTURE of one document and, below it, the OCR text of the same document (one numbered line "
+    "per printed line; the OCR can misplace or misread words). Use the picture to understand the "
+    "layout: which block is the seller, which is the customer, which number is the invoice number, "
+    "which amount is the total. Then copy each requested value EXACTLY as printed, spelled as in "
+    "the OCR text where the OCR has it. If a value is not printed, return null. Never guess, never "
+    "compute. The seller is the company or person that issued the document and is paid, not the "
+    "customer under 'Bill to' and not a marketplace or payment platform in the footer. Amounts "
+    "are plain numbers without currency (45.50)."
+)
+IMAGE_MAX_SIDE = 1280     # per page: enough to read a receipt; larger only slows a local model down
+
+
+def max_pages() -> int:
+    try:
+        return max(1, int(os.getenv("LLM_MAX_PAGES", "3")))
+    except ValueError:
+        return 3
+
+
+def pick_pages(image, limit: int | None = None) -> list:
+    """
+    The page pictures a vision model is shown, each one page on its own.
+
+    `image` is one picture (a photo, a one-page PDF) or a list of pages (a
+    multi-page PDF). Pages are never stacked into one tall picture: shrunk to
+    1280 px tall, a stack of three A4 pages is about 300 px wide and nothing
+    on it can be read. With more pages than the limit, the first pages (seller,
+    invoice number, date) and the LAST page (the totals) are kept.
+    """
+    if image is None:
+        return []
+    pages = [p for p in image if p is not None] if isinstance(image, (list, tuple)) else [image]
+    limit = limit or max_pages()
+    if len(pages) <= limit:
+        return pages
+    return pages[:limit - 1] + pages[-1:]
+
+
+def encode_images(image, limit: int | None = None) -> list[str]:
+    """Every picked page as base64 JPEG (see pick_pages), in page order."""
+    return [b for b in (encode_image(p) for p in pick_pages(image, limit)) if b]
+
+
+def encode_image(image, max_side: int = IMAGE_MAX_SIDE) -> str | None:
+    """ONE page picture (BGR / grey numpy array) as base64 JPEG for Ollama, or None."""
+    try:
+        import cv2
+        h, w = image.shape[:2]
+        scale = max_side / max(h, w)
+        if scale < 1:
+            image = cv2.resize(image, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+        ok, buf = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        return base64.b64encode(buf.tobytes()).decode() if ok else None
+    except Exception:
+        return None
 
 
 def _schema() -> dict:
@@ -102,6 +216,7 @@ class OllamaClient:
         self.url = (url or os.getenv("OLLAMA_URL", "http://127.0.0.1:11434")).rstrip("/")
         self.model = model or os.getenv("LLM_MODEL", "llama3.2")
         self.timeout = float(timeout or os.getenv("LLM_TIMEOUT", "90"))
+        self._vision: bool | None = None
 
     def _post(self, path: str, body: dict, timeout: float) -> dict:
         req = urllib.request.Request(self.url + path, data=json.dumps(body).encode(),
@@ -109,14 +224,37 @@ class OllamaClient:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read().decode())
 
-    def extract(self, lines: list[str]) -> dict:
+    def vision(self) -> bool:
+        """Can this model be sent the page picture? LLM_VISION=1/0 decides;
+        otherwise Ollama is asked once what the model can do (/api/show)."""
+        want = os.getenv("LLM_VISION", "auto").lower()
+        if want in ("0", "false", "no", "off"):
+            return False
+        if want in ("1", "true", "yes", "on"):
+            return True
+        if self._vision is None:
+            try:
+                info = self._post("/api/show", {"model": self.model}, 5)
+                self._vision = "vision" in (info.get("capabilities") or [])
+            except Exception:
+                self._vision = False
+        return self._vision
+
+    def extract(self, lines: list[str], image_b64: str | list[str] | None = None) -> dict:
+        """`image_b64`: one base64 page picture, or a list of them in page order."""
+        images = [image_b64] if isinstance(image_b64, str) else list(image_b64 or [])
+        user = {"role": "user", "content": build_prompt(lines)}
+        if images:
+            user["images"] = images                    # Ollama: base64 pictures ride on the message
+            if len(images) > 1:
+                user["content"] = (f"The {len(images)} pictures are pages of ONE document, in order.\n\n"
+                                   + user["content"])
         reply = self._post("/api/chat", {
             "model": self.model,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT},
-                         {"role": "user", "content": build_prompt(lines)}],
+            "messages": [{"role": "system", "content": VISION_PROMPT if images else SYSTEM_PROMPT}, user],
             "stream": False,
             "format": _schema(),                       # Ollama structured output: JSON in this shape
-            "options": {"temperature": 0, "num_ctx": 4096},
+            "options": {"temperature": 0, "num_ctx": 4096 + 4096 * len(images) if images else 4096},
             "keep_alive": "10m",                       # keep the model loaded between receipts
         }, self.timeout)
         content = (reply.get("message") or {}).get("content") or "{}"
@@ -147,6 +285,15 @@ def set_llm(client) -> None:
 
 def enabled() -> bool:
     return _OVERRIDE is not None or os.getenv("LLM_ENABLED", "0").lower() in ("1", "true", "yes")
+
+
+def wants_image() -> bool:
+    """Is an LLM on that would be sent the page picture? (main.py renders a PDF page only then.)"""
+    client = get_llm()
+    try:
+        return bool(client is not None and getattr(client, "vision", None) and client.vision())
+    except Exception:
+        return False
 
 
 def get_llm():
@@ -194,7 +341,13 @@ def _spelled_dates(iso: str) -> list[str]:
 
 def on_page(field: str, value: str, lines: list[str]) -> bool:
     """Is this value printed on the page? Checked line by line, ignoring spaces
-    and punctuation (OCR may split "W10-1808-3200 0001")."""
+    and punctuation (OCR may split "W10-1808-3200 0001"). An address spans
+    lines: each of its parts must be printed somewhere."""
+    if field in ADDRESS_FIELDS:
+        parts = [_alnum(p) for p in re.split(r"[,\n]", str(value))]
+        parts = [p for p in parts if len(p) >= 3]
+        page = [_alnum(t) for t in lines]
+        return bool(parts) and all(any(p in ln for ln in page) for p in parts)
     forms = _forms(field, value)
     if not forms:
         return False
@@ -215,9 +368,61 @@ def _as_money(v) -> float | None:
     if v is None or v == "":
         return None
     try:
-        return round(abs(float(str(v).replace(",", "").replace("RM", "").strip())), 2)
+        return round(abs(float(re.sub(r"[^\d.\-]", "", str(v)))), 2)     # "$957", "RM 12.50", "€87"
     except ValueError:
         return None
+
+
+# Words that label each field on a document. Evidence that a printed value IS
+# that field: one of these sits before it on its line or on the line above.
+FIELD_LABELS = {
+    "supplier_name": ["supplier", "vendor", "seller", "sold by", "from", "pembekal", "penjual", "merchant"],
+    "registration_no": ["reg", "registration", "co no", "company no", "roc", "ssm", "brn", "no syarikat"],
+    "tin": ["tin", "tax id", "no cukai"],
+    "sst": ["sst", "service tax no", "sales tax no"],
+    "supplier_phone": ["tel", "phone", "telefon", "fax", "hp", "contact"],
+    "buyer_phone": ["tel", "phone", "telefon", "hp", "contact", "mobile", "bill to", "billed to", "customer"],
+    "supplier_address": ["address", "alamat", "from"],
+    "buyer_address": ["bill to", "billed to", "sold to", "customer", "address", "alamat", "kepada"],
+    "shipping_name": ["ship to", "deliver to", "delivery", "shipping", "consignee"],
+    "shipping_address": ["ship to", "deliver to", "delivery address", "shipping address", "alamat penghantaran"],
+    "invoice_number": ["invoice", "inv", "receipt", "resit", "bill", "doc", "ref", "order", "po", "slip", "no",
+                       "number", "invois", "docket"],
+    "issue_date": ["date", "tarikh", "dated", "issued"],
+    "issue_time": ["time", "masa"],
+    "buyer_name": ["bill to", "sold to", "customer", "buyer", "kepada", "invoice to", "ship to", "pelanggan",
+                   "name", "nama"],
+}
+_RE_LEGAL = re.compile(r"\b(sdn\.?\s*bhd|bhd|berhad|plt|enterprise|trading|ltd|llc|inc|pbc)\b", re.I)
+
+
+def has_label(field: str, value: str, lines: list[str]) -> bool:
+    """Is `value` printed beside a label that names `field`? Looks at the words
+    in front of it on its own line, then at the line above (a heading)."""
+    if field == "supplier_name" and _RE_LEGAL.search(value or ""):
+        return True                                   # a registered name carries its own evidence
+    forms = _forms(field, value)
+    if not forms:
+        return False
+    keys = FIELD_LABELS.get(field, [])
+    for i, t in enumerate(lines):
+        if not any(f in _alnum(t) for f in forms):
+            continue
+        before = re.sub(r"[^a-z ]", " ", _prefix_before(t, forms).lower()).split()[-4:]
+        above = re.sub(r"[^a-z ]", " ", lines[i - 1].lower()).split()[-6:] if i > 0 else []
+        for words in (before, above):
+            phrase = " " + " ".join(words) + " "
+            if any(f" {k} " in phrase for k in keys):
+                return True
+    return False
+
+
+def _prefix_before(line: str, forms: list[str]) -> str:
+    """The text of `line` before the first character of the value."""
+    for k in range(len(line)):
+        if any(_alnum(line[k:]).startswith(f) for f in forms):
+            return line[:k]
+    return ""
 
 
 def should_run(field_map: dict, checks: list) -> bool:
@@ -227,7 +432,7 @@ def should_run(field_map: dict, checks: list) -> bool:
         return True
     for k in list(TEXT_FIELDS)[:7] + ["total_payable"]:      # the fields an invoice cannot do without
         f = field_map.get(k)
-        if k in ("registration_no", "tin", "sst", "supplier_phone"):
+        if k in ("registration_no", "tin", "sst", "supplier_phone", "buyer_phone"):
             continue                                        # often legitimately not printed
         if f is None or not f.value or f.confidence < UNSURE_BELOW:
             return True
@@ -244,40 +449,59 @@ def apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise
     if not should_run(field_map, checks):
         return {"used": False, "skipped": "every key field was read confidently"}
     lines = [l.text for l in result.lines]
+    # A model that can see also gets the page picture (see the note at the top).
+    images: list[str] = []
+    image = getattr(result, "image", None)
+    if image is not None and getattr(client, "vision", None) and client.vision():
+        images = encode_images(image)
     t0 = time.perf_counter()
     try:
-        answer = client.extract(lines)
+        answer = client.extract(lines, image_b64=images) if images else client.extract(lines)
     except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
         return {"used": False, "error": f"Ollama not reachable: {str(e)[:150]}"}
     except Exception as e:                                   # a bad reply never breaks extraction
         return {"used": False, "error": str(e)[:200]}
-    report = {"used": True, "model": getattr(client, "model", "?"),
+    report = {"used": True, "model": getattr(client, "model", "?"), "image_sent": bool(images),
+              "images_sent": len(images),
               "ms": round((time.perf_counter() - t0) * 1000),
-              "filled": [], "agree": [], "disagree": [], "rejected": []}
+              "filled": [], "agree": [], "replaced": [], "disagree": [], "rejected": []}
 
     for field in TEXT_FIELDS:
         raw = answer.get(field)
-        if raw in (None, "") or field not in field_map:
-            continue
+        if blank(raw) or field not in field_map:
+            continue                                         # "null" as text is no answer, not a rejection
         raw = str(raw).strip()
         value = normalise(field, raw) or raw
         if not (on_page(field, raw, lines) or on_page(field, value, lines)):
             report["rejected"].append({"field": field, "value": raw, "why": "not printed on the page"})
             continue
         f = field_map[field]
+        owner = owned_by_other(field, value, field_map)
+        if owner and not (f.value and _alnum(f.value) == _alnum(value)):
+            report["rejected"].append({"field": field, "value": raw, "why": f"already read as {owner}"})
+            continue
+        labelled = has_label(field, raw, lines) or has_label(field, value, lines)
         if f.value and _alnum(f.value) == _alnum(value):
             f.confidence = min(95.0, f.confidence + AGREE_BONUS)
             report["agree"].append(field)
         elif not f.value:
-            field_map[field] = field_cls(field, value, FILL_CONF, "llm", [value])
-            report["filled"].append(field)
+            conf = FILL_LABELLED_CONF if labelled else FILL_CONF
+            field_map[field] = field_cls(field, value, conf, "llm", [value])
+            report["filled"].append({"field": field, "value": value, "label_evidence": labelled})
+        elif labelled and f.confidence < UNSURE_BELOW:
+            # The rules were unsure; the LLM's value is printed AND labelled.
+            old = [f.value] + [c for c in f.candidates if c and c != f.value]
+            field_map[field] = field_cls(field, value, REPLACE_CONF, "llm",
+                                         [value] + [c for c in old if c != value][:2])
+            report["replaced"].append({"field": field, "rules": f.value, "llm": value})
         else:
             if value not in f.candidates:
                 f.candidates = f.candidates + [value]
-            report["disagree"].append({"field": field, "rules": f.value, "llm": value})
+            report["disagree"].append({"field": field, "rules": f.value, "llm": value,
+                                       "label_evidence": labelled})
 
     for field in MONEY_FIELDS:
-        amount = _as_money(answer.get(field))
+        amount = None if blank(answer.get(field)) else _as_money(answer.get(field))
         if amount is None or field not in field_map:
             continue
         if not money_on_page(amount, result.words):
@@ -286,7 +510,7 @@ def apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise
         f = field_map[field]
         if f.value is None:
             field_map[field] = field_cls(field, f"{amount:.2f}", MONEY_FILL_CONF, "llm", [f"{amount:.2f}"])
-            report["filled"].append(field)
+            report["filled"].append({"field": field, "value": f"{amount:.2f}", "label_evidence": False})
         elif abs(float(f.value) - amount) < 0.011:
             f.confidence = min(99.0, f.confidence + 3)
             report["agree"].append(field)

@@ -16,7 +16,7 @@ Python + FastAPI, fully local, with no paid API.
 | 4 | `app/emphasis.py` | Bold / large text, used as a tie-break for the supplier name and the total |
 | 5 | `app/extract.py`, `app/items.py` | Rules: header fields, line items, totals, arithmetic checks |
 | 6 | `app/memory.py` | Supplier memory: a confirmed TIN, SST and so on are filled in next time |
-| 7 | `app/learning.py` | Learns a supplier's layout from the user's corrections |
+| 7 | `app/learning.py` | Learns a layout from the user's corrections: where each value sits, bill labels, item columns |
 | 8 | `app/kie_model.py` | Layout model (LiLT), if one is trained into `models/kie` |
 | 9 | `app/llm.py` | Local LLM (Ollama + Llama 3.2), only if switched on; fills gaps only |
 | 10 | `app/classify.py` | LHDN classification code per item |
@@ -57,6 +57,7 @@ uvicorn app.main:app --reload --port 8001
 | http://127.0.0.1:8001/health | Status: classifier, OCR engines, LLM |
 | http://127.0.0.1:8001/docs | Swagger: try every endpoint from the browser |
 | http://127.0.0.1:8001/debug/view | Drag-and-drop page: preprocessing before and after |
+| http://127.0.0.1:8001/debug/review | Review page: correct by pointing at the receipt, and watch the layout be learned |
 
 ### Try a receipt
 
@@ -86,28 +87,33 @@ curl -F "file=@samples/watsons.png" http://127.0.0.1:8001/extract
 curl -F "file=@samples/watsons.png" http://127.0.0.1:8001/debug/annotate -o overlay.png
 ```
 
-### Try learning from corrections
+### Try learning a layout: the review page
 
-1. Call `POST /extract` on a receipt whose values come out wrong, and copy
-   its `extraction_id`.
-2. Call `POST /corrections` with every field, giving the corrected value
-   where it was wrong:
+Open **http://127.0.0.1:8001/debug/review**.
 
-   ```json
-   {"extraction_id": "<from step 1>", "supplier_name": "KEDAI MAJU SDN BHD",
-    "fields": {"total_payable": {"extracted": "5.19", "corrected": "32.00"},
-               "invoice_number": {"extracted": "A-1", "corrected": null}},
-    "items": []}
-   ```
+1. Choose a receipt the system reads wrongly and click **Read receipt**. The
+   banner says "New layout: nothing learned for it yet".
+2. For each wrong value, click **Point** on its row (or click into it), then
+   click the words on the receipt, or drag a box around them. Mark a row that
+   is not a real item with **Not an item**.
+3. Click **Save corrections**. The result lists what was learned: where each
+   field sits (beside its label, under a heading, or at a position), the
+   bill labels, the item columns, and the training record saved for the
+   layout model.
+4. Read **another document with the same layout**, with different values or
+   even a different supplier. The banner says "Learned layout recognised" and
+   the values come out right (source `template`, 86% after one correction,
+   92% after two).
 
-   The response shows `"layout_learning": "ok"` and what was learned.
-3. Call `POST /extract` on another receipt from the same supplier. The
-   `learning` block lists the labels it used.
-4. `GET /learning/labels` shows everything learned.
-   `POST /learning/forget` with `{"label": "grand sum"}` removes one.
+**What has been learned** shows the store. `POST /learning/forget` with
+`{"label": "grand sum"}` removes one bill label; `POST /learning/forget-template`
+with `{"key": "name:contoso traders"}` removes a whole learned layout.
 
-The learning is stored in `data/learning.json`, and snapshots in
-`data/snapshots/` (kept 30 days). Delete both to start from nothing.
+The learning is stored in `data/learning.json`, snapshots in
+`data/snapshots/` (kept 30 days), and training records in `kie/data/own/`.
+Delete them to start from nothing. Learning is shared by every company
+using the service. The request formats for your own review screen are in
+`REVIEW_API.md`.
 
 ## 3. Switch on the local LLM (optional)
 
@@ -143,7 +149,8 @@ skip when the sample images are missing.
 | `test_items.py`, `test_ecommerce.py` | Rules for each receipt layout met so far |
 | `test_quality_readiness.py`, `test_overlay.py` | Photo quality gate, readiness score, overlay |
 | `test_emphasis.py` | Bold and text size |
-| `test_learning.py` | Learning layouts from corrections |
+| `test_learning.py`, `test_layout_learning.py` | Learning from corrections: labels, positions, fingerprint, item columns, training records |
+| `test_purchase_order.py` | Purchase-order rules: SUPPLIER block, PO No, US dates, currency |
 | `test_kie.py` | Layout-model data pipeline and merge (training smoke test needs torch) |
 | `test_llm.py` | LLM fallback: fills only printed values, never overwrites, Ollama down |
 | `test_api.py`, `test_classify.py` | API endpoints, classification |

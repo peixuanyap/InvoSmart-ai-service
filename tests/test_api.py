@@ -97,7 +97,10 @@ def test_corrections_are_learned_immediately():
     assert "MONTHLY FEE,010" in csv_text
 
 
-def test_supplier_memory_fills_missing_tin():
+def test_supplier_memory_fills_missing_tin(monkeypatch):
+    """Filling a field from an EARLIER document's value is off by default (the
+    service reads the page and learns layouts; master data is Node's), and
+    still available with SUPPLIER_MEMORY=1."""
     from app.extract import extract_all
     from tests.helpers import build, right
     client.post("/corrections", json={
@@ -110,5 +113,25 @@ def test_supplier_memory_fills_missing_tin():
         [("MILO 1KG", 40), right("1", 470), right("15.90", 620), right("15.90", 760)],
         [("Total", 40), right("15.90", 760)],
     ])
+    assert extract_all(r)["fields"]["tin"]["value"] is None          # default: nothing remembered is filled in
+    monkeypatch.setenv("SUPPLIER_MEMORY", "1")
     p = extract_all(r)
     assert p["fields"]["tin"]["value"] == "C1122334455" and p["fields"]["tin"]["source"] == "memory"
+
+
+def test_response_always_carries_the_document_code_hint():
+    """A fixed response shape: `document_code_hint` is always there, null for
+    an ordinary invoice, a code for a consolidated / self-billed / e-commerce one."""
+    import cv2
+    import numpy as np
+
+    def png(rows):
+        img = np.full((60 + 40 * len(rows), 700, 3), 255, np.uint8)
+        for i, t in enumerate(rows):
+            cv2.putText(img, t, (20, 50 + 40 * i), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 2, cv2.LINE_AA)
+        return cv2.imencode(".png", img)[1].tobytes()
+
+    r = client.post("/extract", files={"file": ("r.png", png(["KEDAI MAJU SDN BHD", "MILO 1KG  1  25.00",
+                                                              "TOTAL  25.00"]), "image/png")}).json()
+    assert "document_code_hint" in r and r["document_code_hint"] is None
+    assert "buyer_phone" in r["fields"]

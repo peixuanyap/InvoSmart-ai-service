@@ -33,13 +33,19 @@ import re
 from dataclasses import dataclass, field, asdict
 
 from . import emphasis as _emph
+from .currency import PREFIX_RE as _CUR, PREFIXES as _CUR_FORMS
 from .ocr import Line, OcrResult, Word
 
 # ── Token patterns ───────────────────────────────────────────────────────────
 _MONEY_CORE = r"(?:\d{1,3}(?:,\d{3})+|\d+)\.\d{2}"
 RE_MONEY_TOKEN = re.compile(
-    r"^(?P<open>\()?(?P<neg>-)?(?:RM|MYR|\$)?\s*(?P<num>" + _MONEY_CORE + r")(?P<neg2>-)?(?P<close>\))?(?P<flag>[A-Z]{1,3})?$",
+    r"^(?P<open>\()?(?P<neg>-)?" + _CUR + r"?\.?\s*(?P<num>" + _MONEY_CORE + r")(?P<neg2>-)?(?P<close>\))?(?P<flag>[A-Z]{1,3})?$",
     re.I)
+# "$80", "€1,250", "¥3000": a whole amount with no cents. Only with a currency
+# sign in front (any in currency.py) — a bare "80" could be a quantity, a code
+# or a page number.
+RE_MONEY_WHOLE = re.compile(
+    r"^(?P<open>\()?(?P<neg>-)?" + _CUR + r"\.?\s?(?P<num>\d{1,3}(?:,\d{3})+|\d{1,7})(?P<close>\))?$", re.I)
 # "189,00" — a decimal point misread as a comma
 RE_MONEY_COMMA = re.compile(r"^\(?-?(?:RM)?(\d{1,3}(?:\.\d{3})*),(\d{2})\)?$", re.I)
 RE_PERCENT = re.compile(r"^\(?(\d{1,2}(?:\.\d{1,2})?)%\)?$")          # "6%" or "(6%)"
@@ -179,6 +185,10 @@ def money_value(text: str) -> tuple[float, bool, str | None] | None:
         val = float(m.group("num").replace(",", ""))
         neg = bool(m.group("neg") or m.group("neg2") or (m.group("open") and m.group("close")))
         return val, neg, (m.group("flag") or None)
+    m = RE_MONEY_WHOLE.match(t)
+    if m:
+        neg = bool(m.group("neg") or (m.group("open") and m.group("close")))
+        return float(m.group("num").replace(",", "")), neg, None
     m = RE_MONEY_COMMA.match(t)
     if m:
         val = float(m.group(1).replace(".", "") + "." + m.group(2))
@@ -259,6 +269,44 @@ def _mark_dates(toks: list[Tok]) -> list[Tok]:
             out[i] = Tok(t.word, "date")
             if i + 1 < len(out) and out[i + 1].kind in ("int", "index") and (out[i + 1].value or 0) <= 2100:
                 out[i + 1] = Tok(out[i + 1].word, "date")
+    return out
+
+
+def _signed_columns(region: list[Line], page_w: float) -> list[tuple[float, float]]:
+    """
+    Columns where the table prints whole amounts WITH a currency sign ("₹320",
+    "$80"), as (left, right) edges. Only a column seen on at least two rows
+    counts: one stray "$5" in a description is not a column.
+    """
+    seen: list[tuple[float, float]] = []
+    for l in region:
+        for w in l.words:
+            if RE_MONEY_WHOLE.match(w.text.strip()):
+                seen.append((w.x, w.right))
+    tol = max(0.02 * page_w, 12)
+    cols = []
+    for a, b in seen:
+        same = [s_ for s_ in seen if abs(s_[0] - a) < tol or abs(s_[1] - b) < tol]
+        if len(same) >= 2 and not any(abs(c[0] - a) < tol or abs(c[1] - b) < tol for c in cols):
+            cols.append((a, b))
+    return cols
+
+
+def _promote_bare(toks: list[Tok], cols: list[tuple[float, float]], page_w: float) -> list[Tok]:
+    """
+    OCR sometimes drops the currency sign on one row ("Denim Jacket 1 320 320"
+    between "2 ₹80 ₹160" and "3 ₹50 ₹150"). A bare whole number standing in a
+    column where the other rows print a signed amount is that amount.
+    """
+    if not cols:
+        return toks
+    tol = max(0.02 * page_w, 12)
+    out = []
+    for t in toks:
+        if t.kind in ("int", "text", "barcode") and re.fullmatch(r"\d{1,3}(?:,\d{3})+|\d{1,7}", t.text) \
+                and any(abs(t.word.x - a) < tol or abs(t.word.right - b) < tol for a, b in cols):
+            t = Tok(t.word, "money", float(t.text.replace(",", "")))
+        out.append(t)
     return out
 
 
@@ -469,8 +517,11 @@ def _looks_like_item_start(toks: list[Tok]) -> bool:
     return False
 
 
-def find_regions(result: OcrResult) -> tuple[int, int]:
-    """Return (first_item_line_idx, summary_start_idx) as indices into result.lines."""
+def find_regions(result: OcrResult, summary_labels: set[str] | None = None) -> tuple[int, int]:
+    """Return (first_item_line_idx, summary_start_idx) as indices into result.lines.
+
+    summary_labels: bill labels learned from corrections ("amount settled"); a
+    row carrying one ends the item table even though no rule knows the words."""
     lines = result.lines
     header_idx = None
     for i, ln in enumerate(lines):
@@ -502,7 +553,8 @@ def find_regions(result: OcrResult) -> tuple[int, int]:
 
     end = len(lines)
     for i in range(start, len(lines)):
-        if _is_summary_start(lines[i], tokenize(lines[i])):
+        if _is_summary_start(lines[i], tokenize(lines[i])) or \
+                (summary_labels and line_label(lines[i].text) in summary_labels):
             end = i
             break
     return start, end
@@ -948,15 +1000,52 @@ def _tax_type_from_label(text: str) -> str:
 
 
 # ── Item extraction ──────────────────────────────────────────────────────────
-def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, int, list[int]]:
-    """Returns (items, unparsed_descriptions, start_idx, summary_idx, unparsed_line_indices)."""
+def _hinted_columns(header: Line | None, hints: dict[str, str], page_w: float):
+    """Column centres (and the code column's span) from headings a user's
+    correction tied to each part: {"qty": "qty", "price": "item price", "code": "item code"}."""
+    if header is None or not hints:
+        return {}, None
+    hws = sorted(header.words, key=lambda w: w.x)
+    toks = [re.sub(r"[^a-z]", "", w.text.lower()) for w in hws]
+    cols, code_span = {}, None
+    for role, label in hints.items():
+        want = label.split()
+        for i in range(len(hws) - len(want) + 1):
+            if toks[i:i + len(want)] == want:
+                x0, x1 = hws[i].x, hws[i + len(want) - 1].right
+                if role == "code":
+                    hi = hws[i + len(want)].x if i + len(want) < len(hws) else page_w
+                    code_span = (x0 - 0.01 * page_w, hi - 0.01 * page_w)
+                elif role in ("qty", "price", "amount", "discount"):
+                    cols[role] = (x0 + x1) / 2.0
+                break
+    return cols, code_span
+
+
+def extract_items(result: OcrResult, column_hints: dict[str, str] | None = None,
+                  summary_labels: set[str] | None = None
+                  ) -> tuple[list[LineItem], list[str], int, int, list[int]]:
+    """Returns (items, unparsed_descriptions, start_idx, summary_idx, unparsed_line_indices).
+
+    column_hints: {part: heading} learned from a user's correction of this
+    layout (learning.py), e.g. {"qty": "qty", "code": "item code"}. A heading
+    found in the table header pins that column; the rest is read as usual."""
     lines = result.lines
-    start, end = find_regions(result)
+    start, end = find_regions(result, summary_labels)
     region = lines[start:end]
     page_w = result.page_width or (max((l.right for l in lines), default=1000))
+    signed = _signed_columns(region, page_w)
+
+    def tok_row(l: Line) -> list[Tok]:
+        return _promote_bare(tokenize(l), signed, page_w)
     amount_right, tol = _amount_column(region, page_w)
     header = lines[start - 1] if start > 0 and _is_header_row(lines[start - 1]) else None
+    if header is None and column_hints and start > 0:
+        header = lines[start - 1]
     cols = learn_columns(region, header, page_w)
+    hinted, hinted_code = _hinted_columns(header, column_hints or {}, page_w)
+    if hinted:
+        cols = {**(cols or {}), **hinted}
     # Only trust a learned column map when it explains more than the plain
     # "rightmost money is the amount" heuristic would: at least a price or
     # an excl/tax pair must have been identified.
@@ -966,7 +1055,7 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
     # are wrapped description lines ("Eames Chair (Grey)" under the item row).
     num_lefts = []
     for l in region:
-        tk = tokenize(l)
+        tk = tok_row(l)
         if not any(t.kind == "money" for t in tk):
             continue
         first_text = next((i for i, t in enumerate(tk) if t.kind == "text"), None)
@@ -981,7 +1070,7 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
     desc_limit = (sorted(num_lefts)[len(num_lefts) // 2] - 0.02 * page_w) if num_lefts else None
     credit = _credit_column(header, page_w)
     ref_span = _reference_column(header, page_w)
-    code_span = _code_column(header, page_w)
+    code_span = hinted_code or _code_column(header, page_w)
     keep_lead = not _has_index_column(region)
     last_row_was_item = False
 
@@ -1052,7 +1141,7 @@ def extract_items(result: OcrResult) -> tuple[list[LineItem], list[str], int, in
                 continue
             if any(p.search(text) for p in NON_ITEM):
                 continue
-            toks = tokenize(ln)
+            toks = tok_row(ln)
             if code_span:
                 in_code = [t for t in toks if t.kind != "money" and code_span[0] <= t.x < code_span[1]]
                 if in_code:
@@ -1261,7 +1350,7 @@ def _charge_name(text: str) -> str:
     return " ".join(words).strip(" :.-") or text.strip()
 
 
-_CURRENCY_WORDS = {"rm", "myr", "sen", "usd", "sgd"}
+_CURRENCY_WORDS = {"sen"} | {p.lower() for p in _CUR_FORMS if p.isalpha()}   # rm, myr, usd, rp …
 
 
 def line_label(text: str) -> str:

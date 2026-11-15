@@ -136,18 +136,20 @@ def test_agreement_raises_confidence(fake_model):
 
 
 def test_model_fills_a_field_the_rules_missed(fake_model):
-    fake_model([("SUPPLIER_TIN", "C20880050010", 0.93)])
-    p = extract_all(build(_rows(), page_width=800))
-    f = p["fields"]["tin"]
-    assert f["value"] == "C20880050010" and f["source"] == "model"
+    rows = _rows()
+    rows.insert(2, "Hotline 03-7712 3456")                # printed, but no rule reads "Hotline"
+    fake_model([("SUPPLIER_PHONE", "03-7712 3456", 0.93)])
+    p = extract_all(build(rows, page_width=800))
+    f = p["fields"]["supplier_phone"]
+    assert f["value"] == "0377123456" and f["source"] == "model"
 
 
 def test_confident_rules_are_not_overridden_but_sent_to_review(fake_model):
-    fake_model([("BUYER_NAME", "Someone Else", 0.99)])
+    fake_model([("BUYER_NAME", "Kuala Lumpur", 0.99)])      # printed, but not the buyer
     p = extract_all(build(_rows(), page_width=800))
     f = p["fields"]["buyer_name"]
     assert f["value"] == "Alicia Tan"                       # rules were sure (80 %)
-    assert "Someone Else" in f["candidates"] and f["confidence"] <= 70
+    assert "Kuala Lumpur" in f["candidates"] and f["confidence"] <= 70
 
 
 def test_a_disagreeing_total_becomes_a_failed_check_never_a_new_total(fake_model):
@@ -236,3 +238,51 @@ def test_lilt_tokenizer_config_naming_layoutlmv3_still_encodes(tmp_path):
                             [1, 2, 3])
     assert len(wins) == 1 and wins[0]["bbox"][0] == kie_model.CLS_BOX
     assert [l for l in wins[0]["labels"] if l != -100] == [1, 2, 3]
+
+
+def test_a_model_value_inside_the_rules_value_never_replaces_it(fake_model):
+    """The folio prints the logo "HYATT REGENCY RESORT" above the name "HYATT
+    REGENCY KUANTAN RESORT". A model sure of the shorter logo text must not
+    replace the full name the rules read."""
+    from tests.test_items import _hyatt_rows
+    fake_model([("SUPPLIER_NAME", "HYATT REGENCY RESORT", 0.97)])
+    p = extract_all(build(_hyatt_rows(), page_width=1040))
+    assert p["fields"]["supplier_name"]["value"] == "HYATT REGENCY KUANTAN RESORT"
+    assert p["kie"]["disagree"]
+
+
+def test_a_model_value_not_printed_on_the_page_is_rejected(fake_model):
+    fake_model([("SUPPLIER_TIN", "C20880050010", 0.99)])
+    p = extract_all(build(_rows(), page_width=800))
+    assert p["fields"]["tin"]["value"] is None and p["kie"]["rejected"][0]["model"] == "C20880050010"
+
+
+def test_a_model_value_that_is_only_part_of_the_rules_value_keeps_the_whole(fake_model):
+    fake_model([("SUPPLIER_NAME", "THUNDER MATCH", 0.99)])
+    p = extract_all(build(_rows(), page_width=800))
+    assert p["fields"]["supplier_name"]["value"] == "THUNDER MATCH TECHNOLOGY SDN BHD"
+
+
+def test_the_layout_model_cannot_give_the_buyers_phone_to_the_supplier():
+    """A model trained on shop receipts reads a phone near the top as the shop's."""
+    from app import kie_model
+    from app.extract import extract_all
+    from tests.helpers import build, right
+
+    class Model:
+        version = "test"
+        def predict_result(self, result):
+            return [("SUPPLIER_PHONE", "+123-456-7891", 0.97, [])]
+
+    r = build([[("Billed to:", 93), ("Invoice No. 12378", 700)], [("Marcus Lee", 93)], [("+123-456-7891", 93)],
+               [("Item", 90), ("Quantity", 460), ("Unit Price", 600), ("Total", 805)],
+               [("Linen Shirt", 90), ("2", 465), ("$95", 598), right("$190", 860)],
+               [("Total", 600), right("$190", 860)]], page_width=990)
+    kie_model.set_kie_model(Model())
+    try:
+        p = extract_all(r)
+    finally:
+        kie_model.set_kie_model(None)
+    assert p["fields"]["supplier_phone"]["value"] is None
+    assert p["fields"]["buyer_phone"]["value"] == "+123-456-7891"
+    assert any(x["field"] == "supplier_phone" for x in p["kie"]["rejected"])

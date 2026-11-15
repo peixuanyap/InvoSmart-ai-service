@@ -12,6 +12,7 @@ final payload.
 """
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass, asdict
 from datetime import datetime
@@ -19,6 +20,7 @@ from datetime import datetime
 from .ocr import Line, OcrResult, Word, regroup_columns
 from . import items as _items
 from . import emphasis as _emph
+from . import address as _address
 from . import learning as _learning
 from . import llm as _llm
 from .kie_model import get_kie
@@ -59,8 +61,8 @@ ANCHORS = {
                        "po no", "po number", "p o no", "purchase order no", "purchase order number"],
     "issue_date":     ["date", "tarikh", "invoice date", "tarikh invois", "dated", "issued on"],
     "issue_time":     ["time", "masa"],
-    "buyer_name":     ["customer name", "buyer name", "nama pelanggan", "bill to", "sold to", "customer", "pelanggan",
-                       "buyer", "kepada", "invoice to", "ship to"],
+    "buyer_name":     ["customer name", "buyer name", "nama pelanggan", "bill to", "billed to", "sold to", "customer",
+                       "pelanggan", "buyer", "kepada", "invoice to", "invoiced to", "issued to", "ship to"],
     "total_tax_amount": ["sst", "gst", "service tax", "sales tax", "cukai", "tax", "total tax"],
 }
 
@@ -493,7 +495,8 @@ def name_part(text: str) -> str:
 
 
 SUPPLIER_BOLD_BONUS = 1.25
-_RE_BILL_TO = re.compile(r"\bbill\s*to\b|\bkepada\b", re.I)
+# The heading of the BUYER's block: "Bill To", "Billed to:", "Invoice To", "Kepada".
+_RE_BILL_TO = re.compile(r"\bbill(?:ed)?\s*to\b|\binvoiced?\s*to\b|\bissued\s*to\b|\bkepada\b", re.I)
 
 
 def _emphasis_report(result: OcrResult, field_map: dict, summary, item_start: int) -> dict:
@@ -562,8 +565,7 @@ def extract_supplier_name(result: OcrResult, item_start: int, use_block: bool = 
         block = _supplier_from_block(head)
         if block is not None:
             return block
-    bill_to_idx = next((i for i, l in enumerate(head)
-                        if "bill to" in _norm(l.text) or "kepada" in _norm(l.text)), None)
+    bill_to_idx = next((i for i, l in enumerate(head) if _RE_BILL_TO.search(l.text)), None)
     cand_lines = head[:bill_to_idx] if bill_to_idx else head[:max(1, min(len(head), 8))]
     # A two-column header can put the supplier and "Bill to" on ONE row:
     # "Anthropic, PBC @anthropic Bill to". The part before the label is the
@@ -586,8 +588,8 @@ def extract_supplier_name(result: OcrResult, item_start: int, use_block: bool = 
         return name_part(text[:m.start()] if m and m.start() > 0 else text)
 
     def usable(l: Line) -> bool:
-        if _RE_LABELLED.match(l.text):
-            return False
+        if _RE_LABELLED.match(l.text) or l.text.rstrip().endswith(":"):
+            return False                                     # a label or a heading ("Billed to:"), never a name
         i = head.index(l)
         # A town on its own line ("CHERAS") ends the address above it.
         if i > 0 and _items.ADDRESS_LIKE.search(head[i - 1].text) and len(l.text.split()) <= 3 \
@@ -658,12 +660,32 @@ def extract_supplier_name(result: OcrResult, item_start: int, use_block: bool = 
     ranked = sorted(top_lines, key=score, reverse=True)
     best = ranked[0]
     value = clean(best.text)
-    m = re.search(r"\bbill\s*to\b|\bkepada\b", value, re.I)
+    m = _RE_BILL_TO.search(value)
     if m:
         value = value[:m.start()].strip(" ,.-|")
     has_suffix = any(s in value.upper() for s in COMPANY_SUFFIXES)
     conf = min(92.0, best.conf) if has_suffix else min(70.0, best.conf)
     return FieldResult("supplier_name", value, conf, "position", [clean(l.text) for l in ranked[:3]])
+
+
+_RE_ACCOUNT_NAME = re.compile(r"\b(?:account\s*name|acc(?:ount)?\s*holder|beneficiary(?:\s*name)?|"
+                              r"nama\s*akaun|payable\s*to)\s*[:.]\s*(.+)$", re.I)
+
+
+def _supplier_from_account(result: OcrResult) -> FieldResult | None:
+    """
+    No name at the top (only a logo): the seller is the one the invoice asks to
+    be paid, the holder of the printed bank account ("Account Name: Samira
+    Hadid"). Shown for review.
+    """
+    for line in result.lines:
+        m = _RE_ACCOUNT_NAME.search(line.text)
+        if not m:
+            continue
+        value = name_part(_person_value(m.group(1)))
+        if re.search(r"[A-Za-z]{3}", value) and not re.search(r"\d{3,}", value):
+            return FieldResult("supplier_name", value, 72, "anchor", [value])
+    return None
 
 
 _RE_NEXT_LABEL = re.compile(
@@ -702,6 +724,11 @@ def extract_buyer_name(result: OcrResult, item_start: int,
                        supplier: FieldResult | None = None) -> FieldResult:
     for line, anchor in _find_anchor_lines(result, ANCHORS["buyer_name"]):
         tail = _value_after_anchor(line, anchor)
+        if not tail and anchor in _BLOCK_HEADINGS:
+            under = _name_under_heading(result, line)        # "Billed to:" on its own, the name below it
+            if under:
+                return FieldResult("buyer_name", under, 80, "anchor", [under])
+            continue
         if not tail or re.match(r"(?i)(id|no|code|copy|address|addr|alamat|type|tel|phone|e-?mail|service|care|"
                                 r"support|signature|sign)\b", tail):
             continue
@@ -712,6 +739,38 @@ def extract_buyer_name(result: OcrResult, item_start: int,
     if member.value:
         return member
     return _buyer_by_position(result, item_start, supplier)
+
+
+_BLOCK_HEADINGS = {"bill to", "billed to", "sold to", "customer", "buyer", "kepada", "invoice to", "invoiced to",
+                   "issued to", "ship to", "pelanggan"}
+
+
+def _name_under_heading(result: OcrResult, heading: Line) -> str | None:
+    """
+    A buyer block printed as a heading with the name UNDER it:
+
+        Billed to:                         Invoice No. 12345
+        Estelle Darcy                      30 July 2025
+        +123-456-7890
+
+    The name is the first line below the heading in the heading's own column
+    (the other column holds the invoice number and date).
+    """
+    lines = result.lines
+    i = next((k for k, l in enumerate(lines) if l is heading), None)
+    if i is None:
+        return None
+    tol = max(3 * heading.height, 30)
+    for below in lines[i + 1:i + 6]:
+        if below.top < heading.bottom - 2 or abs(below.left - heading.left) > tol:
+            continue                                         # the other column
+        text = clean_name(below.text)
+        if _RE_LABELLED.match(below.text) or not re.search(r"[A-Za-z]{2}", text) \
+                or re.search(r"\d{3,}", text) or _items.ADDRESS_LIKE.search(text):
+            return None                                      # an address or a phone: no name printed
+        value = _person_value(text)
+        return value or None
+    return None
 
 
 _RE_NAME_LINE = re.compile(r"^\s*(?:name|nama)\s*[:.]\s*(.+)$", re.I)
@@ -837,6 +896,8 @@ def extract_payment_mode(result: OcrResult) -> FieldResult:
     # "Payment Method: Online Banking" says it outright.
     for line in result.lines:
         m = _RE_PAYMENT_LABEL.search(line.text)
+        if m and re.match(r"\s*\d", m.group(1)) and any(p.search(m.group(1)) for p, _ in DATE_PATTERNS):
+            continue        # "Pay by: 5 July 2025" is a due date, not a way of paying
         if m:
             code = _payment_code(m.group(1))
             if code:
@@ -851,11 +912,297 @@ def extract_payment_mode(result: OcrResult) -> FieldResult:
         for code, hints in PAYMENT_MODE_HINTS.items():
             if any(re.search(r"(?<![a-z])" + re.escape(h) + r"(?![a-z])", t) for h in hints):
                 return FieldResult("payment_mode", code, 80, "anchor", [code])
+    # An invoice that prints the seller's bank account to pay into ("Account No.:
+    # 123-456-7890" under a bank name) asks for a bank transfer. Not certain, so
+    # it is shown for review.
+    text = _norm(result.raw_text)
+    if re.search(r"\b(?:account|acc|a c)\s*(?:no|number)\b", text) and re.search(r"\bbank\b", text):
+        return FieldResult("payment_mode", "03", 70, "anchor", ["03"])
     return FieldResult("payment_mode", None, 0, "pattern", [])
 
 
+_RE_ANY_PHONE = re.compile(r"\+?\(?\d[\d\-\s().]{6,}\d")
+_PHONE_WORDS = ("tel", "phone", "fax", "whatsapp", "hp", "h p", "mobile", "contact")
+
+
+def _phone_value(text: str) -> str | None:
+    """A phone number in `text`: a Malaysian one as digits ("0123456789"),
+    any other as printed ("+123-456-7891"), never assuming a country."""
+    m = RE_MY_PHONE.search(text)
+    if m:
+        return re.sub(r"[-\s]", "", m.group(1))
+    for m in _RE_ANY_PHONE.finditer(text):
+        v = re.sub(r"\s+", " ", m.group(0)).strip()
+        digits = re.sub(r"\D", "", v)
+        if 9 <= len(digits) <= 15 and not any(p.search(v) for p, _ in DATE_PATTERNS):
+            return v
+    return None
+
+
+# ── Blocks under a heading: the buyer's, the shipping recipient's ──────────
+_RE_BUYER_HEAD = re.compile(r"\b(bill(?:ed)?\s*to|invoiced?\s*to|issued\s*to|sold\s*to|kepada|"
+                            r"customer|buyer|pelanggan|pembeli)\b\s*:?", re.I)
+_RE_SHIP_HEAD = re.compile(r"\b(ship(?:ped)?\s*to|deliver(?:ed|y)?\s*to|delivery\s*address|shipping\s*address|"
+                           r"deliver\s*address|alamat\s*penghantaran|hantar\s*ke|consignee)\b\s*:?", re.I)
+# Words after "Customer" that make it a label of something else, not a heading.
+_NOT_A_BLOCK = re.compile(r"\s*(id|no|code|copy|service|care|support|signature|sign|tin|ref|number|#)\b", re.I)
+_RE_OTHER_HEAD = re.compile(r"\s*(payment\s*information|payment\s*details|bank\s*details|remarks?|notes?|terms|"
+                            r"supplier|vendor|seller|from)\b\s*:?", re.I)
+
+
+def _runs(words: list[Word], gap: float) -> list[list[Word]]:
+    """A line's words cut into column runs at gaps wider than `gap`."""
+    ws = sorted(words, key=lambda w: w.x)
+    runs: list[list[Word]] = []
+    for w in ws:
+        if runs and w.x - runs[-1][-1].right <= gap:
+            runs[-1].append(w)
+        else:
+            runs.append([w])
+    return runs
+
+
+def _headings(result: OcrResult, rx: re.Pattern) -> list[tuple[int, list[Word], list[Word]]]:
+    """Every place `rx` is printed as a heading, at WORD level, so two headings
+    side by side ("Bill To:      Ship To:") are told apart. Each hit:
+    (line index, the heading's words, the words after it in the same run)."""
+    hits = []
+    for i, line in enumerate(result.lines):
+        h = max((w.h for w in line.words), default=10)
+        for run in _runs(line.words, max(2.5 * h, 20)):
+            text, starts = "", []
+            for w in run:
+                starts.append(len(text) + (1 if text else 0))
+                text = (text + " " + w.text) if text else w.text
+            m = rx.match(text) or rx.search(text)
+            if not m or m.start() > 0 and not re.search(r"[:]\s*$", text[:m.start()]) and m.start() > 2:
+                continue
+            if rx is _RE_BUYER_HEAD and _NOT_A_BLOCK.match(text[m.end():]):
+                continue                                     # "Customer ID 123", "Customer Service"
+            first = max(k for k, st in enumerate(starts) if st <= m.start())
+            last = max(k for k, st in enumerate(starts) if st < m.end())
+            hits.append((i, run[first:last + 1], run[last + 1:]))
+    return hits
+
+
+def _block_under(result: OcrResult, li: int, head: list[Word], tail: list[Word],
+                 max_lines: int = 8) -> list[tuple[int, str, list[Word]]]:
+    """
+    The block a heading introduces: what follows it on its own line, then the
+    lines below it IN ITS COLUMN, until a gap, another heading, or the item
+    table. Each entry: (line index, text, words).
+    """
+    x0, x1 = head[0].x, head[-1].right
+    h = max(w.h for w in head)
+    out: list[tuple[int, str, list[Word]]] = []
+    if tail:
+        out.append((li, " ".join(w.text for w in tail), tail))
+    last_bottom = max(w.bottom for w in head + tail)
+    for j in range(li + 1, min(li + 1 + max_lines, len(result.lines))):
+        ln = result.lines[j]
+        if _items._is_header_row(ln):
+            break
+        hj = max((w.h for w in ln.words), default=h)
+        cands = [r for r in _runs(ln.words, max(2.5 * hj, 20))
+                 if abs(r[0].x - x0) <= 3 * h or (r[0].x <= x1 and r[-1].right >= x0)]
+        if not cands:
+            if ln.top - last_bottom > 1.5 * h:
+                break
+            continue
+        run = min(cands, key=lambda r: abs(r[0].x - x0))
+        if min(w.y for w in run) - last_bottom > 2.5 * max(h, hj):
+            break                                            # a gap: the block has ended
+        text = " ".join(w.text for w in run)
+        if _RE_BUYER_HEAD.match(text) or _RE_SHIP_HEAD.match(text) or _RE_OTHER_HEAD.match(text):
+            break                                            # the next block's heading
+        out.append((j, text, run))
+        last_bottom = max(w.bottom for w in run)
+    return out
+
+
+def _block_entries(result: OcrResult, kind: str) -> list[tuple[int, str, list[Word]]]:
+    """The buyer's ("buyer") or the shipping recipient's ("ship") block.
+    The buyer block falls back to a "Ship to" one when no "Bill to" is printed."""
+    rx = _RE_SHIP_HEAD if kind == "ship" else _RE_BUYER_HEAD
+    for li, head, tail in _headings(result, rx):
+        if kind == "buyer" and _RE_SHIP_HEAD.search(" ".join(w.text for w in head)):
+            continue
+        block = _block_under(result, li, head, tail)
+        if block:
+            return block
+    if kind == "buyer":
+        return _block_entries(result, "ship")
+    return []
+
+
+def _buyer_block(result: OcrResult) -> list[Line]:
+    """The LINES the buyer's block runs over (used to keep the customer's phone
+    out of the supplier's). See _block_entries."""
+    idx = {j for j, _, _ in _block_entries(result, "buyer")}
+    return [result.lines[j] for j in sorted(idx)]
+
+
+def _is_phone_line(text: str) -> bool:
+    return bool(_phone_value(text)) and len(re.sub(r"[^A-Za-z]", "", re.sub(
+        r"(?i)\b(tel|phone|fax|hp|h/p|mobile|contact|no)\b", "", text))) <= 2
+
+
+def _address_from(entries: list[tuple[int, str, list[Word]]], skip_first_name: bool = True) -> tuple[str | None, list]:
+    """The address lines of a block: the first address-looking line and the
+    lines that continue it. A name, a phone, an e-mail or "Attn:" are not
+    address; a label prefix ("Address: ") is cut off."""
+    from .address import continues_address, looks_like_address
+    got: list[tuple[str, list[Word]]] = []
+    for k, (_, text, words) in enumerate(entries):
+        t = re.sub(r"(?i)^\s*(address|addr|alamat)\s*[:.]?\s*", "", text).strip()
+        if _is_phone_line(t) or re.search(r"@|\bemail\b|\battn\b|\battention\b", t, re.I):
+            if got:
+                break
+            continue
+        if not got:
+            if looks_like_address(t):
+                got.append((t, words))
+            continue
+        if continues_address(t, [g for g, _ in got]) and len(got) < 6:
+            got.append((t, words))
+        else:
+            break
+    if not got:
+        return None, []
+    return ", ".join(t.strip(" ,") for t, _ in got), [w for _, ws in got for w in ws]
+
+
+def extract_buyer_address(result: OcrResult) -> FieldResult:
+    value, _ = _address_from(_block_entries(result, "buyer"))
+    if not value:
+        return FieldResult("buyer_address", None, 0, "anchor", [])
+    from .address import parse
+    p = parse(value)
+    return FieldResult("buyer_address", value, 82 if (p["postcode"] or p["state"]) else 74, "anchor", [value])
+
+
+def extract_shipping(result: OcrResult) -> tuple[FieldResult, FieldResult]:
+    """The shipping recipient's name and address, under "Ship to / Deliver to /
+    Delivery address". Both empty when the document prints no such block."""
+    from .address import looks_like_address, parse
+    entries = []
+    for li, head, tail in _headings(result, _RE_SHIP_HEAD):
+        entries = _block_under(result, li, head, tail)
+        if entries:
+            break
+    name = None
+    if entries:
+        t = entries[0][1].strip()
+        if (re.search(r"[A-Za-z]{2}", t) and not looks_like_address(t) and not _is_phone_line(t)
+                and ":" not in t and not re.search(r"@|\d{3,}", t)):
+            name = _person_value(t) or None
+    value, _ = _address_from(entries)
+    nf = FieldResult("shipping_name", name, 80 if name else 0, "anchor", [name] if name else [])
+    if not value:
+        return nf, FieldResult("shipping_address", None, 0, "anchor", [])
+    p = parse(value)
+    return nf, FieldResult("shipping_address", value, 82 if (p["postcode"] or p["state"]) else 74, "anchor", [value])
+
+
+def extract_supplier_address(result: OcrResult, supplier: FieldResult) -> FieldResult:
+    """
+    The seller's address, outside the buyer and shipping blocks:
+      1. after an "Address:" / "Alamat:" label;
+      2. under the seller's NAME, in its column: the letterhead on a receipt,
+         or the name printed again at the foot of a template invoice
+         ("Juliana Silva / 123 Anywhere St., Any City") — skipping a
+         registration or tax-ID line in between.
+    """
+    from .address import continues_address, looks_like_address, parse
+    blocked = {j for j, _, _ in _block_entries(result, "buyer")} | \
+              {j for li, hd, tl in _headings(result, _RE_SHIP_HEAD) for j, _, _ in _block_under(result, li, hd, tl)}
+
+    def done(value: str, base: float) -> FieldResult:
+        p = parse(value)
+        return FieldResult("supplier_address", value, base if (p["postcode"] or p["state"]) else base - 8,
+                           "anchor", [value])
+
+    for j, line in enumerate(result.lines):
+        if j in blocked:
+            continue
+        m = re.search(r"(?i)(?<![a-z])(address|alamat)\s*[:.]\s*(.+)$", line.text)
+        if m and not re.search(r"(?i)(customer|buyer|delivery|shipping|billing|e-?mail)\s*$",
+                               line.text[:m.start()]):
+            parts = [m.group(2).strip()]
+            for nxt in result.lines[j + 1:j + 4]:
+                if continues_address(nxt.text, parts) and ":" not in nxt.text:
+                    parts.append(nxt.text.strip())
+                else:
+                    break
+            return done(", ".join(p.strip(" ,") for p in parts), 82)
+
+    name = _norm(supplier.value or "")
+    if not name:
+        return FieldResult("supplier_address", None, 0, "anchor", [])
+    toks = name.split()
+    for j, line in enumerate(result.lines):
+        if j in blocked:
+            continue
+        h = max((w.h for w in line.words), default=10)
+        for run in _runs(line.words, max(2.5 * h, 20)):
+            norm = [_norm(w.text) for w in run]
+            at = next((k for k in range(len(norm) - len(toks) + 1) if norm[k:k + len(toks)] == toks), None)
+            if at is None:
+                continue
+            span = run[at:at + len(toks)]
+            if at > 0 and run[at - 1].text.rstrip().endswith(":"):
+                continue                                     # "Account Name: Juliana Silva": a label's value
+            got, skipped = [], 0
+            x0, x1 = span[0].x, span[-1].right
+            last_bottom = max(w.bottom for w in span)
+            for k in range(j + 1, min(j + 8, len(result.lines))):
+                if k in blocked or _items._is_header_row(result.lines[k]):
+                    break
+                ln = result.lines[k]
+                hk = max((w.h for w in ln.words), default=h)
+                cands = [r for r in _runs(ln.words, max(2.5 * hk, 20)) if r[0].x <= x1 + h and r[-1].right >= x0 - h]
+                if not cands:
+                    if ln.top - last_bottom > 3 * h:
+                        break
+                    continue                                 # a line of the other column, between
+                if min(w.y for r in cands for w in r) - last_bottom > 3 * h:
+                    break                                    # too far below: not this name's block
+                last_bottom = max(w.bottom for r in cands for w in r)
+                text = " ".join(w.text for w in max(cands, key=lambda r: min(r[-1].right, x1) - max(r[0].x, x0)))
+                text = re.sub(r"(?i)^\s*(address|alamat)\s*[:.]?\s*", "", text)
+                if not got:
+                    if looks_like_address(text):
+                        got.append(text)
+                    elif skipped < 2 and re.search(r"(?i)\b(reg|co\.?\s*no|company|roc|brn|sst|gst|tin|\(\d)",
+                                                   text) or (skipped < 1 and _norm(text) in name):
+                        skipped += 1                         # "(Co. Reg 1234-X)" between the name and the address
+                    else:
+                        break
+                elif continues_address(text, got) and not _is_phone_line(text) and len(got) < 6:
+                    got.append(text)
+                else:
+                    break
+            if got:
+                return done(", ".join(t.strip(" ,") for t in got), 80)
+    return FieldResult("supplier_address", None, 0, "anchor", [])
+
+
+def extract_buyer_phone(result: OcrResult) -> FieldResult:
+    """The customer's phone: inside the buyer block, labelled or not. (LHDN asks
+    for the buyer's contact number; a shop receipt usually has none.)"""
+    for _, text, _ in _block_entries(result, "buyer"):
+        v = _phone_value(text)
+        if v and (_is_phone_line(text) or any(k in _norm(text) for k in _PHONE_WORDS)):
+            labelled = any(k in _norm(text) for k in _PHONE_WORDS)
+            return FieldResult("buyer_phone", v, 82 if labelled else 78, "anchor", [v])
+    return FieldResult("buyer_phone", None, 0, "anchor", [])
+
+
 def extract_supplier_phone(result: OcrResult) -> FieldResult:
+    buyer = {id(l) for l in _buyer_block(result)}
     for line in result.lines:
+        if id(line) in buyer:
+            continue                                         # the customer's phone, not the seller's
         if not any(k in _norm(line.text) for k in ("tel", "phone", "fax", "whatsapp", "hp", "h p")):
             continue
         m = RE_MY_PHONE.search(line.text)
@@ -873,29 +1220,16 @@ def extract_supplier_phone(result: OcrResult) -> FieldResult:
     return FieldResult("supplier_phone", None, 0, "anchor", [])
 
 
-_CURRENCY_SYMBOLS = (                      # most specific first: "S$" before "$"
-    (re.compile(r"US\$"), "USD", 85), (re.compile(r"(?<![A-Z])S\$"), "SGD", 85),
-    (re.compile(r"(?<![A-Z])A\$"), "AUD", 85), (re.compile(r"HK\$"), "HKD", 85),
-    (re.compile(r"€"), "EUR", 85), (re.compile(r"£"), "GBP", 85), (re.compile(r"[¥￥]"), "JPY", 70),
-    (re.compile(r"\$\s*\d"), "USD", 65),     # a bare $ is usually US dollars, but could be S$/A$: review
-)
-
-
 def extract_currency(result: OcrResult) -> FieldResult:
     """
     The currency the amounts are in. RM / MYR wins whenever it is printed;
     otherwise an ISO code (USD, SGD …), then a symbol ($, S$, €, £).  A bare
     "$" is read as USD below the review line, since S$ and A$ also exist.
     """
-    t = result.raw_text.upper()
-    if "MYR" in t or re.search(r"(?<![A-Z])RM\s*\d|\bRM\b", t):
-        return FieldResult("currency", "MYR", 90, "pattern", ["MYR"])
-    for cur in ("USD", "SGD", "EUR", "GBP", "AUD", "JPY", "CNY", "THB", "IDR", "HKD"):
-        if re.search(r"\b" + cur + r"\b", t):
-            return FieldResult("currency", cur, 85, "pattern", [cur])
-    for pat, cur, conf in _CURRENCY_SYMBOLS:
-        if pat.search(result.raw_text):
-            return FieldResult("currency", cur, conf, "pattern", [cur])
+    from .currency import detect                          # every currency, one table (currency.py)
+    found = detect(result.raw_text)
+    if found:
+        return FieldResult("currency", found[0], found[1], "pattern", [found[0]])
     return FieldResult("currency", "MYR", 60, "default", ["MYR"])
 
 
@@ -914,11 +1248,17 @@ def document_context(result: OcrResult) -> dict:
 
 def _apply_supplier_memory(field_map: dict[str, FieldResult]) -> None:
     """
-    Most receipts print no TIN and no SST number.  If this supplier has been
-    confirmed before, fill the gaps from the remembered profile (source
-    "memory") and correct a slightly mis-OCR'd supplier name to the confirmed
-    spelling.  Printed values are never overwritten by memory.
+    OFF unless SUPPLIER_MEMORY=1.
+
+    Fills a supplier's TIN / registration / SST / phone from values confirmed
+    on an EARLIER document (source "memory"). That is remembering values, not
+    reading this document: a number that changes from one invoice to the next
+    (a customer's phone on a "Billed to" block) comes back stale. The AI
+    service reads what is printed and learns LAYOUTS; a supplier's master
+    data belongs in the application's database, which Node owns.
     """
+    if os.getenv("SUPPLIER_MEMORY", "0").lower() not in ("1", "true", "yes"):
+        return
     try:
         store = get_store()
     except Exception:                                    # pragma: no cover
@@ -998,7 +1338,7 @@ def _model_value(field: str, text: str) -> str | None:
     if field == "registration_no":
         m = RE_BRN_SUFFIXED.search(t) or RE_BRN.search(t)
         return m.group(1) if m and m.groups() else (m.group(0) if m else None)
-    if field == "supplier_phone":
+    if field in ("supplier_phone", "buyer_phone"):
         d = re.sub(r"\D", "", t)
         return d if len(d) >= 9 else None
     if field == "payment_mode":
@@ -1035,7 +1375,8 @@ def _apply_kie(result: OcrResult, field_map: dict[str, FieldResult], checks: lis
             best[entity] = (text, prob)
 
     report = {"used": True, "version": getattr(model, "version", "?"), "agree": [], "filled": [],
-              "replaced": [], "disagree": []}
+              "replaced": [], "disagree": [], "rejected": []}
+    page_lines = [l.text for l in result.lines]
     for entity, field in MODEL_TEXT_FIELDS.items():
         if entity not in best or field not in field_map:
             continue
@@ -1044,6 +1385,22 @@ def _apply_kie(result: OcrResult, field_map: dict[str, FieldResult], checks: lis
         if not mv:
             continue
         f = field_map[field]
+        # The same guard as the LLM: a value the model assembles must be printed
+        # as it is on the page. Words it skipped ("HYATT REGENCY RESORT" from
+        # "HYATT REGENCY KUANTAN RESORT") make a value that is printed nowhere.
+        printed = _llm.on_page(field, text, page_lines) or _llm.on_page(field, mv, page_lines)
+        part_of = set(_norm(mv).split()) <= set(_norm(f.value or "").split())
+        if f.value and not _same(field, f.value, mv) and part_of:
+            report["disagree"].append({"field": field, "rules": f.value, "model": mv, "p": round(prob, 3),
+                                       "why": "part of the rules' value"})
+            continue                       # the model's words are all in the rules' value: keep the whole
+        if not printed and not (f.value and _same(field, f.value, mv)):
+            report["rejected"].append({"field": field, "model": mv, "why": "not printed like this on the page"})
+            continue
+        owner = _llm.owned_by_other(field, mv, field_map)
+        if owner and not (f.value and _same(field, f.value, mv)):
+            report["rejected"].append({"field": field, "model": mv, "why": f"already read as {owner}"})
+            continue
         if f.value and _same(field, f.value, mv):
             f.confidence = min(99.0, f.confidence + 5)
             report["agree"].append(field)
@@ -1081,6 +1438,63 @@ def _apply_kie(result: OcrResult, field_map: dict[str, FieldResult], checks: lis
     return report
 
 
+# ── Word ids for the review screen ───────────────────────────────────────────
+_PART_NAME = {"desc": "description", "qty": "quantity", "price": "unit_price", "amount": "total_excluding_tax",
+              "discount": "discount_amount"}
+
+
+def _attach_word_ids(result: OcrResult, payload: dict) -> None:
+    """
+    payload["page"]: every word with its box, in the order the snapshot and
+    /corrections use (learning.page_words). payload["field_words"] and
+    ["item_words"]: which of those words each value was read from — the same
+    placement the overlay draws — so a review screen can highlight them and
+    send them back unchanged when the user confirms a value.
+    """
+    words = _learning.page_words(result)
+    payload["page"] = {"width": result.page_width, "height": result.page_height,
+                       "words": [[w.text, int(w.x), int(w.y), int(w.right), int(w.bottom)] for w, _ in words]}
+
+    def inside(box) -> list[int]:
+        x0, y0, x1, y1 = box
+        return [i for i, (w, _) in enumerate(words) if x0 - 1 <= (w.x + w.right) / 2 <= x1 + 1
+                and y0 - 1 <= (w.y + w.bottom) / 2 <= y1 + 1]
+
+    field_words, item_words = {}, []
+    try:
+        from .annotate import plan
+        pl = plan(result, payload)
+        for key, box in pl["fields"].items():
+            ids = inside(box)
+            for extra in pl.get("extra", {}).get(key, []):
+                ids += inside(extra)
+            if ids:
+                field_words[key] = sorted(set(ids))
+        position = {id(d): k for k, d in enumerate(payload["items"])}
+        item_lines = (payload.get("regions") or {}).get("item_lines") or []
+        item_words = [{} for _ in payload["items"]]
+        for it in pl["items"]:
+            k = position.get(id(it["item"]))
+            if k is None:
+                continue
+            parts = {}
+            for name, boxes in it["parts"].items():
+                if name in _PART_NAME and isinstance(boxes, list):
+                    ids = sorted({i for b in boxes for i in inside(b)})
+                    if ids:
+                        parts[_PART_NAME[name]] = ids
+            code = (it["item"].get("item_code") or "").split()
+            src = set(item_lines[k]) if k < len(item_lines) else set()
+            if code and src:
+                ids = [i for i, (w, li) in enumerate(words) if li in src and w.text in code]
+                if ids:
+                    parts["item_code"] = ids
+            item_words[k] = parts
+    except Exception:                                      # highlighting is a convenience
+        pass
+    payload["field_words"], payload["item_words"] = field_words, item_words
+
+
 # ── Orchestrator ─────────────────────────────────────────────────────────────
 def prepare_result(result: OcrResult) -> OcrResult:
     """
@@ -1102,22 +1516,36 @@ def extract_all(result: OcrResult, already_prepared: bool = False, keep_snapshot
     keep_snapshot: save the lines read (learning.save_snapshot) and return an
     `extraction_id`, so the user's corrections can later teach the layout.
     """
+    page_image = getattr(result, "image", None)
     if not already_prepared:
         result = prepare_result(result)
+    if page_image is not None and getattr(result, "image", None) is None:
+        result.image = page_image                           # regrouping builds a new result
 
     items, unparsed, item_start, summary_start, unparsed_lines = _items.extract_items(result)
 
     # Who the supplier is comes first: what was learned from this supplier's
     # earlier receipts (learning.py) shapes how the bill is read.
     supplier = extract_supplier_name(result, item_start)
+    if not supplier.value:
+        supplier = _supplier_from_account(result) or supplier
     tin_f = extract_tin(result, supplier.value)
     reg_f = extract_registration_no(result, item_start)
     sst_f = extract_sst(result, supplier.value)
     keys = _learning.identity_keys(supplier.value, reg_f.value, sst_f.value, tin_f.value)
+    # A layout the user has corrected before: found by printed ID / name, or by
+    # its fixed words when the name is misread (learning.find_template).
     try:
-        learned = _learning.learned_labels(keys)
+        item_line_set = {i for it in items for i in it.source_lines}
+        tpl, tpl_how = _learning.find_template(keys, result, item_line_set)
+        hints = _learning.column_hints(tpl)
+        learned = _learning.learned_labels(keys, tpl)
+        if hints or learned:
+            # Read the table again knowing its columns and where its bill starts.
+            items, unparsed, item_start, summary_start, unparsed_lines = _items.extract_items(
+                result, hints, set(learned))
     except Exception:                                   # learning must never break extraction
-        learned = {}
+        tpl, tpl_how, learned = None, "", {}
     summary = _items.extract_summary(result, summary_start, learned)
 
     text = _norm(result.raw_text)
@@ -1138,6 +1566,10 @@ def extract_all(result: OcrResult, already_prepared: bool = False, keep_snapshot
         extract_currency(result),
         extract_payment_mode(result),
         extract_supplier_phone(result),
+        extract_buyer_phone(result),
+        extract_supplier_address(result, supplier),
+        extract_buyer_address(result),
+        *extract_shipping(result),
         extract_tax_type(result, summary),
     ]
     field_map = {f.key: f for f in fields}
@@ -1174,13 +1606,18 @@ def extract_all(result: OcrResult, already_prepared: bool = False, keep_snapshot
 
     _apply_supplier_memory(field_map)
     try:
-        templated = _learning.apply_template(result, keys, field_map)
+        templated = _learning.apply_template(result, keys, field_map, tpl, tpl_how) if tpl else []
     except Exception:
         templated = []
     kie_report = _apply_kie(result, field_map, checks)
     # Last resort: a local LLM (Ollama), off unless LLM_ENABLED=1. It only fills
     # gaps with values printed on the page; see llm.py.
     llm_report = _llm.apply(result, field_map, checks, FieldResult, _items.Check, _model_value)
+    # The seller's address is found under the seller's name: if a later stage
+    # named the seller differently (a learned layout, the LLM), look again.
+    if not field_map["supplier_address"].value and field_map["supplier_name"].value \
+            and _norm(field_map["supplier_name"].value) != _norm(supplier.value or ""):
+        field_map["supplier_address"] = extract_supplier_address(result, field_map["supplier_name"])
 
     for f in field_map.values():
         f.confidence = max(0.0, min(99.0, round(f.confidence, 1)))
@@ -1191,6 +1628,10 @@ def extract_all(result: OcrResult, already_prepared: bool = False, keep_snapshot
         "summary": summary.dict(),
         "checks": [c.dict() for c in checks],
         "unparsed_items": unparsed,
+        # Each address split into the parts LHDN asks for (address.py); every
+        # key always present, null when not printed.
+        "addresses": {kind: _address.parse(field_map[f"{kind}_address"].value)
+                      for kind in ("supplier", "buyer", "shipping")},
         "context": document_context(result),
         "kie": kie_report,
         "llm": llm_report,
@@ -1202,8 +1643,13 @@ def extract_all(result: OcrResult, already_prepared: bool = False, keep_snapshot
         "learning": {"supplier_keys": keys, "labels_applied": sorted({lbl for lbl in learned
                                                                        if any(_items.line_label(l.text) == lbl
                                                                               for l in result.lines)}),
-                     "template_fields": templated},
+                     "template_fields": templated,
+                     # how a learned layout was recognised: "id" (registration / SST / TIN),
+                     # "name", "layout" (its fixed words), or "" when none applies
+                     "template": tpl_how,
+                     "template_columns": _learning.column_hints(tpl)},
     }
+    _attach_word_ids(result, payload)
     if keep_snapshot:
         try:
             payload["extraction_id"] = _learning.save_snapshot(result, payload)

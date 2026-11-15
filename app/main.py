@@ -18,6 +18,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,6 +29,7 @@ from .classify import get_model
 from .compare_view import make_comparison_panel
 from .extract import extract_all
 from . import learning
+from . import llm as _llm
 from .memory import get_store
 from .emphasis import PDF_BOLD_WEIGHT, pdf_span_is_bold
 from .ocr import Line, OcrResult, Word, available_engines, group_into_lines, resolve_engine, run_ocr
@@ -235,10 +237,13 @@ def debug_view() -> str:
 
 @app.post("/extract")
 async def extract(file: UploadFile = File(...), classify: bool = True,
-                  engine: str | None = None, force: bool = False) -> dict:
+                  engine: str | None = None, force: bool = False, page: bool = False) -> dict:
     """
     engine: "rapid" (default when installed), "tesseract", or "auto".
     force:  run the pipeline even on an image the quality gate rejected.
+    page:   also return the page for a review screen: the cleaned page image,
+            every word with its box (the ids /corrections refers to), and which
+            words each value was read from.
     """
     raw = await file.read()
     if len(raw) > MAX_BYTES:
@@ -275,23 +280,28 @@ async def extract(file: UploadFile = File(...), classify: bool = True,
         if text_result:
             # A digitally generated PDF already contains perfect text. Running
             # OCR on it would only introduce errors. Always check first.
-            return _finalise_from_pdf_words(text_result, classify, t0, source="pdf_text_layer")
+            return _finalise_from_pdf_words(text_result, classify, t0, source="pdf_text_layer",
+                                            page_raw=raw if page else None, pdf_raw=raw)
         pages = _pdf_pages_to_png(raw)
         # Scanned multi-page PDF: OCR every page and stack them vertically so
         # the item table / totals logic sees one long receipt.
         t_pre = time.perf_counter()
-        parts, diags = [], []
+        parts, diags, images = [], [], []
         for png in pages:
             image, diag = preprocess(png, profile="tesseract" if eng == "tesseract" else "rapid")
             parts.append(run_ocr(image, engine=eng))
             diags.append(diag)
+            images.append(image)
         ocr = _stack_pages(parts)
+        image = _stack_images(images, gap=50) if page else None
+        ocr.image = images                    # for a vision LLM: each page its own picture (llm.pick_pages)
         diag = {"pages": len(pages), "per_page": diags}
         t_ocr = time.perf_counter()
     else:
         image, diag = preprocess(raw, profile="tesseract" if eng == "tesseract" else "rapid")
         t_pre = time.perf_counter()
         ocr = run_ocr(image, engine=eng)
+        ocr.image = image                     # for a vision LLM (llm.py); unused otherwise
         t_ocr = time.perf_counter()
 
     payload = extract_all(ocr, keep_snapshot=True)
@@ -310,7 +320,7 @@ async def extract(file: UploadFile = File(...), classify: bool = True,
             "line_count": len(ocr.lines),
             "raw_text": ocr.raw_text,
         },
-        **_payload_body(payload),
+        **_payload_body(payload, page_image=image if page else None, with_page=page),
         "timings_ms": {
             "preprocess": round((t_pre - t0) * 1000),
             "ocr": round((t_ocr - t_pre) * 1000),
@@ -321,7 +331,45 @@ async def extract(file: UploadFile = File(...), classify: bool = True,
     }
 
 
-def _payload_body(payload: dict) -> dict:
+def _image_data_url(img, max_width: int = 1600) -> tuple[str, float]:
+    """(JPEG data URL, scale from page coordinates to image pixels)."""
+    import base64
+
+    import cv2
+    h, w = img.shape[:2]
+    scale = 1.0
+    if w > max_width:
+        scale = max_width / w
+        img = cv2.resize(img, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
+    ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    return "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode(), scale
+
+
+def _stack_images(images: list, gap: int):
+    """Pages one under another, as _stack_pages lays out their words."""
+    import numpy as np
+    width = max(i.shape[1] for i in images)
+    rows = []
+    for k, img in enumerate(images):
+        if img.ndim == 2:
+            import cv2
+            img = cv2.cvtColor(img, cv2.COLOR_GRAY2BGR)
+        pad = np.full((img.shape[0], width - img.shape[1], 3), 255, np.uint8)
+        rows.append(np.hstack([img, pad]) if pad.shape[1] else img)
+        if k + 1 < len(images):
+            rows.append(np.full((gap, width, 3), 255, np.uint8))
+    return np.vstack(rows)
+
+
+def _payload_body(payload: dict, page_image=None, page_scale: float = 1.0, with_page: bool = False) -> dict:
+    page = None
+    if with_page:
+        page = dict(payload.get("page") or {})
+        if page_image is not None:
+            page["image"], s = _image_data_url(page_image)
+            page["image_scale"] = round(page_scale * s, 6)      # multiply a word box by this to get pixels
+        page["field_words"] = payload.get("field_words") or {}
+        page["item_words"] = payload.get("item_words") or []
     return {
         "fields": payload["fields"],
         "items": payload["items"],
@@ -335,6 +383,12 @@ def _payload_body(payload: dict) -> dict:
         # Send this back in POST /corrections so the layout is learned.
         "extraction_id": payload.get("extraction_id"),
         "learning": payload.get("learning", {}),
+        # supplier / buyer / shipping address split into LHDN's parts (address.py)
+        "addresses": payload.get("addresses", {}),
+        # LHDN document type the context suggests (e.g. 004 consolidated), or
+        # null for an ordinary invoice: {"code", "description", "reason"}.
+        "document_code_hint": payload.get("document_code_hint"),
+        **({"page": page} if page is not None else {}),
     }
 
 
@@ -374,13 +428,22 @@ def corrections(payload: dict) -> dict:
     learned = {"labels": [], "fields": []}
     snap = learning.load_snapshot(payload.get("extraction_id"))
     if snap is not None:
-        final = {}
+        final, marks = {}, {}
         for key, v in (payload.get("fields") or {}).items():
             if isinstance(v, dict):
-                final[key] = v.get("corrected") if v.get("corrected") not in (None, "") else v.get("extracted")
+                changed = v.get("corrected") not in (None, "")
+                final[key] = v.get("corrected") if changed else v.get("extracted")
+                # The words the user pointed at. A value confirmed unchanged
+                # without pointing keeps the words it was read from.
+                if isinstance(v.get("words"), list) and v["words"]:
+                    marks[key] = v["words"]
+                elif not changed and (snap.get("field_words") or {}).get(key):
+                    marks[key] = snap["field_words"][key]
             else:
                 final[key] = v
-        learned = learning.learn(snap, final, payload.get("supplier_name"))
+        item_marks = [it.get("words") for it in (payload.get("items") or [])
+                      if isinstance(it, dict) and isinstance(it.get("words"), dict)]
+        learned = learning.learn(snap, final, payload.get("supplier_name"), marks, item_marks)
     return {"status": "ok", **result, "layout_learned": learned,
             "layout_learning": "ok" if snap is not None else "skipped: no or expired extraction_id",
             "stats": {**get_store().stats(), **learning.stats()}}
@@ -411,6 +474,28 @@ def learning_forget(payload: dict) -> dict:
     if not label:
         raise HTTPException(400, "label required")
     return {"removed": learning.forget_label(label)}
+
+
+@app.post("/learning/forget-template")
+def learning_forget_template(payload: dict) -> dict:
+    """Undo a whole learned layout. Body: {"key": "reg:201901000001"} — any key
+    listed by GET /learning/labels (reg:…, sst:…, tin:…, name:…, layout:…)."""
+    key = (payload or {}).get("key")
+    if not key:
+        raise HTTPException(400, "key required")
+    return {"removed": learning.forget_template(key)}
+
+
+@app.get("/debug/review", response_class=HTMLResponse)
+def debug_review() -> str:
+    """
+    Review and correct a receipt by pointing at it — the click-to-correct
+    screen, served by this service alone (no Node, no Angular) so the
+    learning can be tried and demonstrated: upload, fix a value by clicking
+    the words it is printed in, save, then upload the next receipt with the
+    same layout and watch it come out right.
+    """
+    return (Path(__file__).resolve().parent / "static" / "review.html").read_text(encoding="utf-8")
 
 
 _retrain_state = {"running": False, "last_result": None, "last_error": None, "finished_at": None}
@@ -475,7 +560,8 @@ def _needs_review(payload: dict) -> list[str]:
     costs the SME more time than the typing you saved them.
     """
     flags = []
-    optional = {"buyer_name", "registration_no", "sst", "tin", "supplier_phone", "discount_amount",
+    optional = {"buyer_name", "buyer_phone", "supplier_address", "buyer_address", "shipping_name",
+                "shipping_address", "registration_no", "sst", "tin", "supplier_phone", "discount_amount",
                 "charge_amount", "tax_rate", "issue_time"}
     for key, f in payload["fields"].items():
         if key in optional and f["value"] is None:
@@ -572,7 +658,28 @@ def _stack_pages(parts: list[OcrResult]) -> OcrResult:
                      else "none")
 
 
-def _finalise_from_pdf_words(spans: list[dict], classify: bool, t0: float, source: str) -> dict:
+def _render_pdf_pages(raw: bytes, zoom: float = 2.0) -> list:
+    """Each PDF page as its own picture (BGR array), at `zoom` pixels per point."""
+    import fitz  # PyMuPDF
+    import numpy as np
+    doc = fitz.open(stream=raw, filetype="pdf")
+    imgs = []
+    for pno in range(min(len(doc), MAX_PDF_PAGES)):
+        pix = doc[pno].get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        arr = np.frombuffer(pix.samples, np.uint8).reshape(pix.height, pix.width, pix.n)
+        imgs.append(arr[:, :, ::-1].copy() if pix.n >= 3 else arr)
+    return imgs
+
+
+def _render_pdf(raw: bytes, zoom: float = 2.0):
+    """The PDF's pages as ONE image for the review page, laid out as
+    _try_pdf_words lays out their words (20 pt between pages). The LLM gets the
+    pages separately (_render_pdf_pages)."""
+    return _stack_images(_render_pdf_pages(raw, zoom), gap=int(20 * zoom))
+
+
+def _finalise_from_pdf_words(spans: list[dict], classify: bool, t0: float, source: str,
+                             page_raw: bytes | None = None, pdf_raw: bytes | None = None) -> dict:
     """
     Build real Word/Line objects from PyMuPDF spans — same data structures
     the OCR path uses, so every downstream rule (anchors, position heuristics,
@@ -607,6 +714,11 @@ def _finalise_from_pdf_words(spans: list[dict], classify: bool, t0: float, sourc
     ph = int(max((w.bottom for w in words), default=0)) + 10
     ocr = OcrResult(words=words, lines=lines, mean_conf=99.0, raw_text=raw_text,
                     engine="pdf_text_layer", page_width=pw, page_height=ph, weight_source="pdf_font")
+    if pdf_raw and _llm.wants_image():        # a vision LLM is on: give it the rendered pages
+        try:
+            ocr.image = _render_pdf_pages(pdf_raw, zoom=1.5)
+        except Exception:
+            pass
 
     payload = extract_all(ocr, keep_snapshot=True)
     if classify:
@@ -621,7 +733,8 @@ def _finalise_from_pdf_words(spans: list[dict], classify: bool, t0: float, sourc
         "preprocessing": {"skipped": "PDF text layer read via PyMuPDF (real geometry, not OCR)"},
         "ocr": {"mean_confidence": 99.0, "word_count": len(words),
                 "line_count": len(lines), "raw_text": raw_text},
-        **_payload_body(payload),
+        **_payload_body(payload, page_image=_render_pdf(page_raw) if page_raw else None, page_scale=2.0,
+                        with_page=page_raw is not None),
         "timings_ms": {"total": round((time.perf_counter() - t0) * 1000)},
         "needs_review": _needs_review(payload),
         "readiness": assess_readiness(payload, None).dict(),

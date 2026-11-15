@@ -38,7 +38,8 @@ from dataclasses import dataclass, field
 MANDATORY = ("supplier_name", "issue_date", "total_payable", "total_excluding_tax")
 # Nice to have: their absence usually means the receipt simply does not carry
 # them, which is not the user's problem to solve.
-OPTIONAL = ("tin", "registration_no", "sst", "supplier_phone", "buyer_name",
+OPTIONAL = ("tin", "registration_no", "sst", "supplier_phone", "buyer_name", "buyer_phone",
+            "supplier_address", "buyer_address", "shipping_name", "shipping_address",
             "issue_time", "tax_rate", "discount_amount", "charge_amount")
 
 # Sources that mean "this was READ off the page". A value the pipeline
@@ -63,6 +64,8 @@ LABELS = {
     "supplier_name": "supplier name", "tin": "supplier TIN", "registration_no": "registration number",
     "sst": "SST number", "invoice_number": "invoice number", "issue_date": "invoice date",
     "issue_time": "invoice time", "buyer_name": "buyer name", "supplier_phone": "supplier phone",
+    "buyer_phone": "buyer phone", "supplier_address": "supplier address", "buyer_address": "buyer address",
+    "shipping_name": "shipping recipient", "shipping_address": "shipping address",
     "currency": "currency", "payment_mode": "payment method", "tax_type_code": "tax type",
     "subtotal": "subtotal", "discount_amount": "discount", "charge_amount": "charges",
     "total_excluding_tax": "total before tax", "total_tax_amount": "tax amount",

@@ -34,3 +34,5 @@ data/snapshots/
 # Layout-model training data and trained weights (large; training data has receipt text)
 kie/data/
 models/kie/
+
+export.json

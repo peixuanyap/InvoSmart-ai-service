@@ -91,3 +91,51 @@ $env:LLM_ENABLED="1"; $env:LLM_MODE="always"; python -m evaluate.evaluate_fields
 Compare the field accuracy, the `ms` per receipt, and how many values were
 `rejected`. That count shows how often the model invented a value and the
 check caught it.
+
+## Sending the page image (vision models)
+
+`llama3.2` is a text model: it cannot receive a picture, so it is given the OCR
+text. To let the LLM look at the page itself, use a model that can see. The
+service asks Ollama what the model can do and sends the image automatically.
+
+```
+ollama pull gemma3:4b            (about 3.3 GB; or: qwen2.5vl:7b, llama3.2-vision)
+```
+
+PowerShell, before starting the server:
+
+```
+$env:LLM_ENABLED="1"
+$env:LLM_MODEL="gemma3:4b"
+$env:LLM_TIMEOUT="300"           # a vision model on CPU can take 1-3 minutes per page
+uvicorn app.main:app --port 8001
+```
+
+Try it on one receipt first:
+
+```
+python debug_llm.py samples\invoicetest_v2.jpg --model gemma3:4b
+python debug_llm.py samples\invoicetest_v2.jpg --model gemma3:4b --text-only     (same model, no image)
+```
+
+The script says whether it sent "the page IMAGE and the OCR text" or "the OCR
+TEXT only". In the `/extract` response, `llm.image_sent` says the same.
+
+| Setting | Meaning |
+|---|---|
+| `LLM_VISION=auto` (default) | send the image when Ollama reports the model has the `vision` capability |
+| `LLM_VISION=1` | always send it (older Ollama versions that do not report capabilities) |
+| `LLM_VISION=0` | text only, even with a vision model |
+| `LLM_MAX_PAGES=3` (default) | most pages sent from a multi-page PDF, each as its own picture: the first pages and the last (the totals) |
+
+What is sent: the cleaned page (the same picture the OCR read), resized so its
+longest side is at most 1280 px, as a base64 JPEG in Ollama's `images` list.
+A PDF is turned into pictures first (Ollama cannot read a PDF): a digital PDF
+is rendered page by page, a scanned PDF's cleaned pages are used. Each page is
+a separate picture; a tall strip of stacked pages would be unreadable once
+shrunk. `llm.images_sent` in the `/extract` response says how many went.
+
+What does not change: a value is accepted only if it is printed on the page
+(found in the OCR text), and money is decided by the arithmetic. The image
+helps the model choose the right printed text for each field; it cannot add
+text the OCR did not find.

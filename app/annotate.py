@@ -41,6 +41,11 @@ COLOURS = {
     "issue_time": (200, 160, 60),      # lighter blue: often sits right beside the date
     "buyer_name": (160, 90, 40),         # slate
     "supplier_phone": (120, 120, 120),
+    "buyer_phone": (160, 90, 40),        # slate, like the buyer name
+    "supplier_address": (0, 150, 200),   # darker amber: the seller's block
+    "buyer_address": (150, 110, 70),     # slate: the buyer's block
+    "shipping_name": (120, 60, 160),     # purple: the shipping block
+    "shipping_address": (120, 60, 160),
     "total_payable": (40, 50, 220),      # red — the number that matters most
     "total_excluding_tax": (60, 120, 220),
     "total_tax_amount": (60, 160, 60),   # green
@@ -136,6 +141,9 @@ _ISO_DATE = re.compile(r"^(\d{4})-(\d{2})-(\d{2})$")
 _ISO_TIME = re.compile(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$")
 _MONTH_ABBR = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN",
                "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+_MONTH_FULL = ("JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE", "JULY", "AUGUST", "SEPTEMBER",
+               "OCTOBER", "NOVEMBER", "DECEMBER")
+_WHOLE_MONEY = re.compile(r"^(\d+)\.00$")
 
 
 def _variants(value: str) -> list[str]:
@@ -152,12 +160,18 @@ def _variants(value: str) -> list[str]:
     happily match inside a receipt number.
     """
     out = [value]
+    m = _WHOLE_MONEY.match(str(value))
+    if m:
+        out.append(m.group(1))          # 957.00 printed as "$957" (see locate_field: label required)
     m = _ISO_DATE.match(str(value))
     if m:
         y, mo, d = m.groups()
         mon = _MONTH_ABBR[int(mo) - 1]
+        full, d1 = _MONTH_FULL[int(mo) - 1], str(int(d))
         out += [f"{d}{mo}{y}", f"{d}{mo}{y[2:]}", f"{mo}{d}{y}",
-                f"{d}{mon}{y}", f"{d}{mon}{y[2:]}", f"{y}{mo}{d}"]
+                f"{d}{mon}{y}", f"{d}{mon}{y[2:]}", f"{y}{mo}{d}",
+                # "30 July 2025", "5 July 2025", "July 30, 2025"
+                f"{d}{full}{y}", f"{d1}{full}{y}", f"{d1}{mon}{y}", f"{full}{d1}{y}", f"{mon}{d1}{y}"]
     m = _ISO_TIME.match(str(value))
     if m:
         h, mi, sec = int(m.group(1)), m.group(2), m.group(3)
@@ -192,7 +206,38 @@ LINE_HINTS = {
     "sst": r"sst",
     "registration_no": r"reg|roc|co\.? no|company",
     "supplier_phone": r"tel|phone|fax|hp",
+    "buyer_phone": r"tel|phone|hp|mobile|contact",
 }
+
+
+def _locate_block(result, value: str, taken: set) -> list | None:
+    """Boxes for a multi-line value ("123 Anywhere St., Any City, ST 12345"):
+    its first part where it is not taken yet, each next part on the same line
+    or one of the next three, in order."""
+    segs = [s for s in re.split(r",\s*", str(value)) if s.strip()]
+    if not segs:
+        return None
+    lines = result.lines
+    for i, line in enumerate(lines):
+        first = _find_span(line.words, segs[0])
+        if not first or first in taken:
+            continue
+        boxes, at, ok = [first], i, True
+        for seg in segs[1:]:
+            hit = None
+            for j in range(at, min(at + 4, len(lines))):
+                b = _find_span(lines[j].words, seg)
+                if b and b not in boxes and b not in taken:
+                    hit = (j, b)
+                    break
+            if hit is None:
+                ok = False
+                break
+            at = hit[0]
+            boxes.append(hit[1])
+        if ok:
+            return boxes
+    return None
 
 
 def locate_field(result, value: str, prefer_top: bool = False,
@@ -211,9 +256,13 @@ def locate_field(result, value: str, prefer_top: bool = False,
     if hint is not None and key in NOT_HINTS:
         hint = _Excluding(hint, NOT_HINTS[key])
     fallback = None
+    whole = _WHOLE_MONEY.match(str(value))
     for variant in _variants(str(value)):
+        is_whole = bool(whole) and variant == whole.group(1)
+        if is_whole and hint is None:
+            continue                    # a bare "957" is only trusted beside its own label
         for prefer_hint in (True, False) if hint else (False,):
-            if not prefer_hint and hint is not None and not allow_fallback:
+            if not prefer_hint and hint is not None and (not allow_fallback or is_whole):
                 continue
             box = _locate_one(result, variant, prefer_top, hint if prefer_hint else None, taken,
                               skip, reverse=key in BOTTOM_UP)
@@ -260,7 +309,9 @@ class _Excluding:
         return None if self.avoid.search(text) else self.want.search(text)
 
 
-_MONEYISH = re.compile(r"\d[\d,]*\.\d{2}")
+from .currency import PREFIX_RE as _CUR, printed_forms as _printed_forms  # noqa: E402
+
+_MONEYISH = re.compile(r"\d[\d,]*\.\d{2}|" + _CUR + r"\.?\s?\d[\d,]*")
 
 
 class _NamesTax:
@@ -387,14 +438,12 @@ def _close(a, b, tol=0.006):
 
 
 # ── code-valued fields ──────────────────────────────────────────────────────
-_CURRENCY_WORDS = {"MYR": ("RM", "MYR"), "USD": ("USD", "US$"), "SGD": ("SGD", "S$"),
-                   "EUR": ("EUR",), "GBP": ("GBP",), "CNY": ("CNY", "RMB")}
 
 
 def _locate_currency(result, value: str):
     """The RM / MYR the currency was read from. A token like "RM59.00" gets a
     box around its "RM" part only — the number belongs to an amount field."""
-    words = _CURRENCY_WORDS.get(str(value).upper(), (str(value).upper(),))
+    words = _printed_forms(str(value))                   # "USD" -> US$, USD, $ (currency.py)
     alt = "|".join(re.escape(w) for w in words)
     whole = re.compile(rf"^\(?(?:{alt})\)?[:.]?$", re.I)
     prefix = re.compile(rf"^\(?(?:{alt})(?=[\d.,])", re.I)
@@ -402,7 +451,10 @@ def _locate_currency(result, value: str):
         for w in line.words:
             if whole.match(w.text):
                 return (w.x, w.y, w.right, w.bottom)
-    for line in result.lines:
+    # "$957": prefer the sign on the total line, the one a reader checks
+    lines = sorted(result.lines, key=lambda l: 0 if re.match(r"\s*(?:grand\s+|nett?\s+)?total\b|\s*jumlah\b",
+                                                         l.text, re.I) else 1)
+    for line in lines:
         for w in line.words:
             m = prefix.match(w.text)
             if m:
@@ -426,6 +478,14 @@ def _locate_payment(result, code: str):
         for h in hints:
             if re.search(r"(?<![a-z])" + re.escape(h) + r"(?![a-z])", low):
                 box = _find_span(line.words, h)
+                if box:
+                    return box
+    if str(code) == "03":
+        # extract_payment_mode: bank details to pay into ("Account No.: 123-456-7890")
+        for line in result.lines:
+            m = re.search(r"\b(account|acc|a/c)\.?\s*(no|number)\b", line.text, re.I)
+            if m:
+                box = _find_span(line.words, m.group(0))
                 if box:
                     return box
     return None
@@ -568,7 +628,13 @@ def _item_parts(result, item: dict, line_ids: list[int]) -> dict:
             if label:
                 parts["discount_label"].append(_box_of(label))
             continue
-        desc = [t.word for t in toks if t.kind in ("text", "uom", "percent") and _ALNUM.search(t.text)]
+        # A leading number that made it into the name ("3 Tier Letter Tray") is
+        # part of the description box too.
+        desc = [t.word for k, t in enumerate(toks)
+                if (t.kind in ("text", "uom", "percent") or
+                    (k == 0 and t.kind in ("int", "index") and _norm(t.text) in name_words
+                     and str(item.get("description") or "").startswith(t.text + " ")))
+                and _ALNUM.search(t.text)]
         # Only the words that made it into the item's name: a ledger prints a
         # reference ("Guest Name #4407") on the same row, and boxing it as
         # the description says it was read as one.
@@ -794,6 +860,16 @@ def plan(result, payload: dict) -> dict:
     # A total is never read from inside a line item: "DISC 50% @ 119.50" carries
     # the receipt's total as a discount base, and is not where the total is.
     item_line_ids = {i for ids in item_lines for i in ids}
+    extra: dict[str, list] = {}
+    # An address runs over several lines: box each of its parts, in order,
+    # each on the same line as the part before it or within the next 3.
+    for key, value, f in entries:
+        if key.endswith("_address"):
+            boxes = _locate_block(result, value, taken | item_used)
+            if boxes:
+                placed[key], extra[key] = boxes[0], boxes[1:]
+                placed_values.add(value)
+                taken.update(boxes)
     for strict in (True, False):
         for key, value, f in entries:
             if key in placed:
@@ -833,7 +909,6 @@ def plan(result, payload: dict) -> dict:
     # A discount or charge summed from several printed lines (two vouchers and
     # some coins make 204.19, printed nowhere) is boxed on EVERY line it came
     # from, so the reviewer can check the sum instead of being told "not found".
-    extra: dict[str, list] = {}
     entry_keys = {k for k, _, _ in entries}
     for key, parts_key in (("discount_amount", "discount_parts"), ("charge_amount", "charge_parts")):
         parts = summary.get(parts_key) or []

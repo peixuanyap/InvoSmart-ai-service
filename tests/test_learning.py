@@ -71,7 +71,8 @@ def test_a_correction_teaches_the_next_receipt_from_that_supplier():
                     "KEDAI RUNCIT MAJU SDN BHD")
     assert {"label": "grand sum", "family": "total"} in learned["labels"]
     assert {"label": "service tip", "family": "charge"} in learned["labels"]
-    assert any(f["field"] == "invoice_number" and f["label"] == "docket" for f in learned["fields"])
+    assert any(f["field"] == "invoice_number" and f["anchor"] == "docket" and f["rel"] == "left"
+               for f in learned["fields"])
 
     nxt = extract_all(kedai(sub="12.00", tip="1.00", total="13.00", paid="20.00", change="7.00", docket="A-90001"))
     assert _v(nxt, "total_payable") == "13.00"

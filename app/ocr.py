@@ -112,6 +112,10 @@ class OcrResult:
     page_width: int = 0
     page_height: int = 0
     weight_source: str = "none"   # "pdf_font" | "image_stroke" | "none" (a photo: size only)
+    # The page picture(s) the words were read from: one BGR array, or a list
+    # with one array per page (a multi-page PDF). Only the LLM uses it, and
+    # only with a vision model (llm.py sends each page as its own picture).
+    image: object = field(default=None, repr=False, compare=False)
 
 
 # ── Engine availability ──────────────────────────────────────────────────────
@@ -202,7 +206,9 @@ def run_ocr(image: np.ndarray, engine: str | None = None, lang: str = "eng",
 
 
 # ── RapidOCR ─────────────────────────────────────────────────────────────────
-_NON_LATIN = re.compile(r"[^\x00-\x7F£€]")
+# Currency symbols (£ € ¥ ฿ ₹ …) are kept: they decide the currency.
+from .currency import SYMBOL_CHARS as _SYMBOLS  # noqa: E402
+_NON_LATIN = re.compile(r"[^\x00-\x7F" + re.escape(_SYMBOLS) + r"]")
 
 
 def _run_rapid(image: np.ndarray) -> list[Word]:

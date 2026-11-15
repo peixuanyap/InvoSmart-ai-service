@@ -73,6 +73,15 @@ def match_items(got: list[dict], truth: list[dict]) -> list[tuple[dict, dict]]:
     return pairs
 
 
+def source_group(source: str) -> str:
+    """rules / template (learned layout) / model (layout model) / llm / memory."""
+    s = str(source or "")
+    for name in ("template", "llm", "model", "memory"):
+        if name in s:
+            return name
+    return "rules"
+
+
 def matches(field: str, got, expected) -> bool:
     if got is None or expected is None:
         return got == expected
@@ -105,6 +114,7 @@ def main() -> None:
     root = Path(args.dir)
     stats = defaultdict(lambda: {"correct": 0, "extracted": 0, "present": 0})
     bins = {"90-100": [0, 0], "75-89": [0, 0], "50-74": [0, 0], "0-49": [0, 0]}
+    by_source: dict = defaultdict(lambda: {"90-100": [0, 0], "75-89": [0, 0], "50-74": [0, 0], "0-49": [0, 0]})
     per_file = []
 
     images = sorted(p for p in root.glob("*") if p.suffix.lower() in {".jpg", ".jpeg", ".png"})
@@ -160,6 +170,10 @@ def main() -> None:
             bins[key][1] += 1
             if ok:
                 bins[key][0] += 1
+            if got is not None:
+                src = source_group(result["fields"].get(field, {}).get("source", ""))
+                by_source[src][key][1] += 1
+                by_source[src][key][0] += ok
 
         per_file.append({"file": img_path.name, "correct": hits, "total": len(truth)})
         print(f"{img_path.name:28s} {hits}/{len(truth)}")
@@ -197,6 +211,14 @@ def main() -> None:
         rate = c / t if t else 0.0
         calib[band] = {"correct": c, "total": t, "actual_accuracy": round(rate, 3)}
         print(f"{band:>10} {c:>8} {t:>7} {rate*100:>7.1f}%")
+    print("\nBY SOURCE  (correct/total per confidence band; a source whose 75-89")
+    print("           values are right less than ~75% of the time is over-confident)")
+    print(f"{'source':>10} " + " ".join(f"{b:>10}" for b in bins))
+    calib_src = {}
+    for src, bb in sorted(by_source.items()):
+        cells = " ".join(f"{c:>4}/{t:<4}  " if t else f"{'-':>10}" for c, t in bb.values())
+        print(f"{src:>10} {cells}")
+        calib_src[src] = {b: {"correct": c, "total": t} for b, (c, t) in bb.items()}
     print("\nThe 90-100 band should be >=90% actually correct. If it isn't, lower")
     print("the confidence you assign to that rule — an over-confident field is the")
     print("one users wave through and LHDN rejects.")
@@ -204,7 +226,8 @@ def main() -> None:
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.out).write_text(json.dumps(
         {"overall_accuracy": round(overall, 4), "per_field": table,
-         "calibration": calib, "per_file": per_file}, indent=2), encoding="utf-8")
+         "calibration": calib, "calibration_by_source": calib_src, "per_file": per_file}, indent=2),
+        encoding="utf-8")
 
 
 if __name__ == "__main__":
