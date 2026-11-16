@@ -30,7 +30,7 @@ class FakeLLM:
     def __init__(self, answer: dict | Exception):
         self.answer, self.calls = answer, 0
 
-    def extract(self, lines):
+    def extract(self, lines, timeout=None):
         self.calls += 1
         if isinstance(self.answer, Exception):
             raise self.answer
@@ -255,7 +255,7 @@ def test_page_image_goes_to_a_vision_model_only():
         def __init__(self, sees): self.sees = sees
         def vision(self): return self.sees
 
-        def extract(self, lines, image_b64=None):
+        def extract(self, lines, image_b64=None, timeout=None):
             self.got = image_b64
             return {"invoice_number": "INV-9"}
 
@@ -302,7 +302,7 @@ def test_each_pdf_page_is_its_own_picture(monkeypatch):
         model = "vision-test"
         got = None
         def vision(self): return True
-        def extract(self, lines, image_b64=None):
+        def extract(self, lines, image_b64=None, timeout=None):
             self.got = image_b64
             return {}
 
@@ -336,7 +336,7 @@ def test_null_written_as_text_is_no_answer():
 
     class Wordy:
         model = "wordy"
-        def extract(self, lines, image_b64=None):
+        def extract(self, lines, image_b64=None, timeout=None):
             return {"supplier_name": "null", "tin": "None", "issue_time": "", "invoice_number": "INV-9",
                     "total_payable": "null"}
 
@@ -357,7 +357,7 @@ def test_the_buyers_phone_is_never_given_to_the_supplier():
 
     class Confused:                                       # what a model trained on shop receipts did
         model = "confused"
-        def extract(self, lines, image_b64=None):
+        def extract(self, lines, image_b64=None, timeout=None):
             return {"supplier_phone": "+123-456-7891", "buyer_name": "Marcus Lee"}
 
     r = build([[("Billed to:", 93), ("Invoice No. 12378", 700)], [("Marcus Lee", 93)], [("+123-456-7891", 93)],
@@ -379,3 +379,50 @@ def test_an_address_is_printed_when_every_part_is():
     page = ["Bill To:", "8 Jalan Lain", "50450 Kuala Lumpur"]
     assert llm.on_page("buyer_address", "8 Jalan Lain, 50450 Kuala Lumpur", page)
     assert not llm.on_page("buyer_address", "8 Jalan Lain, 50450 Shah Alam", page)
+
+
+# ── Time budget (/extract never outlasts the backend's wait) ─────────────────
+def test_llm_is_skipped_when_the_read_has_used_up_its_time(monkeypatch):
+    import time as _t
+    calls = []
+
+    class Fake:
+        model = "fake"; timeout = 90
+        def vision(self): return False
+        def extract(self, lines, image_b64=None, timeout=None):
+            calls.append(timeout); return {}
+
+    monkeypatch.setattr(llm, "get_llm", lambda: Fake())
+    monkeypatch.setattr(llm, "should_run", lambda *a: True)
+    result = type("R", (), {"lines": [], "image": None})()
+    try:
+        llm.set_deadline(_t.perf_counter() + 3)          # less than MIN_LLM_SECONDS left
+        report = llm.apply(result, {}, [], None, None, lambda f, v: v)
+        assert report["used"] is False and "no time left" in report["skipped"]
+        assert calls == []
+
+        llm.set_deadline(_t.perf_counter() + 40)         # time left: the call gets at most that
+        llm.apply(result, {}, [], None, None, lambda f, v: v)
+        assert calls and calls[0] <= 38
+    finally:
+        llm.set_deadline(None)
+
+
+def test_a_model_that_runs_out_of_time_does_not_fail_the_read(monkeypatch):
+    class Slow:
+        model = "slow"; timeout = 90
+        def vision(self): return False
+        def extract(self, lines, image_b64=None, timeout=None):
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(llm, "get_llm", lambda: Slow())
+    monkeypatch.setattr(llm, "should_run", lambda *a: True)
+    result = type("R", (), {"lines": [], "image": None})()
+    try:
+        llm.set_deadline(None)
+        import time as _t
+        llm.set_deadline(_t.perf_counter() + 30)
+        report = llm.apply(result, {}, [], None, None, lambda f, v: v)
+        assert report["used"] is False and "returned without it" in report["error"]
+    finally:
+        llm.set_deadline(None)

@@ -18,11 +18,12 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Path
+from pathlib import Pathc
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, Response
+from starlette.concurrency import run_in_threadpool
 
 from .annotate import make_annotated_overlay
 from .classify import get_model
@@ -38,6 +39,9 @@ from .quality import assess as assess_quality
 from .readiness import assess as assess_readiness
 
 MAX_PDF_PAGES = int(os.getenv("MAX_PDF_PAGES", "10"))
+# Seconds one /extract may take in total; keep it below the backend's
+# AI_SERVICE_TIMEOUT_MS (120 s) so an answer always arrives in time.
+EXTRACT_BUDGET_S = float(os.getenv("EXTRACT_BUDGET_S", "100"))
 
 app = FastAPI(title="InvoSmart AI Service", version="2.0")
 
@@ -75,7 +79,7 @@ async def debug_compare(file: UploadFile = File(...)) -> Response:
     if len(raw) > MAX_BYTES:
         raise HTTPException(413, "File exceeds 10 MB")
     try:
-        png_bytes = make_comparison_panel(raw)
+        png_bytes = await run_in_threadpool(make_comparison_panel, raw)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return Response(content=png_bytes, media_type="image/png")
@@ -96,7 +100,7 @@ async def quality_check(file: UploadFile = File(...)) -> dict:
     if file.content_type == "application/pdf":
         return {"label": "not_applicable", "usable": True, "warnings": [], "advice": []}
     try:
-        return assess_quality(raw).dict()
+        return (await run_in_threadpool(assess_quality, raw)).dict()
     except ValueError as e:
         raise HTTPException(400, str(e))
 
@@ -113,8 +117,8 @@ async def debug_annotate(file: UploadFile = File(...), engine: str | None = None
         raise HTTPException(413, "File exceeds 10 MB")
     eng = resolve_engine(engine)
     try:
-        png_bytes = make_annotated_overlay(
-            raw, profile="tesseract" if eng == "tesseract" else "rapid", engine=eng)
+        png_bytes = await run_in_threadpool(
+            make_annotated_overlay, raw, profile="tesseract" if eng == "tesseract" else "rapid", engine=eng)
     except ValueError as e:
         raise HTTPException(400, str(e))
     return Response(content=png_bytes, media_type="image/png")
@@ -250,15 +254,26 @@ async def extract(file: UploadFile = File(...), classify: bool = True,
         raise HTTPException(413, "File exceeds 10 MB")
     if file.content_type not in ALLOWED:
         raise HTTPException(415, f"Unsupported type {file.content_type}")
+    # Reading a receipt takes seconds of CPU. Done here, on the event loop, it
+    # would hold up every other request until it finished (a quality check sent
+    # alongside would time out), so it runs on a worker thread.
+    return await run_in_threadpool(_extract_sync, raw, file.content_type, classify, engine, force, page)
 
+
+def _extract_sync(raw: bytes, content_type: str, classify: bool, engine: str | None,
+                  force: bool, page: bool) -> dict:
     t0 = time.perf_counter()
+    # The backend waits AI_SERVICE_TIMEOUT_MS (120 s by default). The LLM step
+    # gets only what is left of EXTRACT_BUDGET_S, so a slow model can never
+    # turn a finished read into a timeout: past the budget it is skipped.
+    _llm.set_deadline(t0 + EXTRACT_BUDGET_S)
 
     # Judge the photograph before spending 30 s reading it.  A blurred photo
     # produces missing fields that look exactly like fields the receipt never
     # printed, and the user cannot tell the two apart — so say so up front,
     # while they still have the receipt in their hand.
     quality = None
-    if file.content_type != "application/pdf":
+    if content_type != "application/pdf":
         try:
             quality = assess_quality(raw).dict()
         except ValueError as e:
@@ -275,7 +290,7 @@ async def extract(file: UploadFile = File(...), classify: bool = True,
             }
 
     eng = resolve_engine(engine)
-    if file.content_type == "application/pdf":
+    if content_type == "application/pdf":
         text_result = _try_pdf_words(raw)
         if text_result:
             # A digitally generated PDF already contains perfect text. Running

@@ -58,6 +58,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -240,8 +241,10 @@ class OllamaClient:
                 self._vision = False
         return self._vision
 
-    def extract(self, lines: list[str], image_b64: str | list[str] | None = None) -> dict:
-        """`image_b64`: one base64 page picture, or a list of them in page order."""
+    def extract(self, lines: list[str], image_b64: str | list[str] | None = None,
+                timeout: float | None = None) -> dict:
+        """`image_b64`: one base64 page picture, or a list of them in page order.
+        `timeout`: seconds for this call (default LLM_TIMEOUT)."""
         images = [image_b64] if isinstance(image_b64, str) else list(image_b64 or [])
         user = {"role": "user", "content": build_prompt(lines)}
         if images:
@@ -256,7 +259,7 @@ class OllamaClient:
             "format": _schema(),                       # Ollama structured output: JSON in this shape
             "options": {"temperature": 0, "num_ctx": 4096 + 4096 * len(images) if images else 4096},
             "keep_alive": "10m",                       # keep the model loaded between receipts
-        }, self.timeout)
+        }, timeout or self.timeout)
         content = (reply.get("message") or {}).get("content") or "{}"
         data = json.loads(content)
         return data if isinstance(data, dict) else {}
@@ -294,6 +297,25 @@ def wants_image() -> bool:
         return bool(client is not None and getattr(client, "vision", None) and client.vision())
     except Exception:
         return False
+
+
+# ── Time budget ──────────────────────────────────────────────────────────────
+# /extract sets a deadline for the whole read (main.EXTRACT_BUDGET_S). The LLM
+# runs last and gets only the time left, so a slow model (or one still
+# loading) never makes the backend give up on an otherwise finished read.
+# Per thread: each request is read on its own worker thread.
+_budget = threading.local()
+MIN_LLM_SECONDS = 8          # less than this left: not worth starting the model
+
+
+def set_deadline(deadline: float | None) -> None:
+    """time.perf_counter() value by which the LLM must have answered (None: no limit)."""
+    _budget.deadline = deadline
+
+
+def time_left() -> float | None:
+    d = getattr(_budget, "deadline", None)
+    return None if d is None else d - time.perf_counter()
 
 
 def get_llm():
@@ -454,10 +476,28 @@ def apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise
     image = getattr(result, "image", None)
     if image is not None and getattr(client, "vision", None) and client.vision():
         images = encode_images(image)
+    left = time_left()
+    if left is not None and left < MIN_LLM_SECONDS:
+        return {"used": False, "skipped": f"no time left ({max(0, round(left))} s) — returned without the LLM"}
+    timeout = getattr(client, "timeout", None)
+    if left is not None:
+        timeout = max(1.0, min(timeout or left, left - 2))
     t0 = time.perf_counter()
+    # Only a budgeted call (from /extract) passes a timeout; other callers keep
+    # the client's own LLM_TIMEOUT.
+    kw = {"timeout": timeout} if left is not None else {}
     try:
-        answer = client.extract(lines, image_b64=images) if images else client.extract(lines)
-    except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        if images:
+            answer = client.extract(lines, image_b64=images, **kw)
+        else:
+            answer = client.extract(lines, **kw)
+    except TimeoutError:
+        return {"used": False, "error": f"the LLM took longer than {round(timeout or 0)} s — returned without it"}
+    except urllib.error.URLError as e:
+        if isinstance(e.reason, TimeoutError):
+            return {"used": False, "error": f"the LLM took longer than {round(timeout or 0)} s — returned without it"}
+        return {"used": False, "error": f"Ollama not reachable: {str(e)[:150]}"}
+    except ConnectionError as e:
         return {"used": False, "error": f"Ollama not reachable: {str(e)[:150]}"}
     except Exception as e:                                   # a bad reply never breaks extraction
         return {"used": False, "error": str(e)[:200]}
