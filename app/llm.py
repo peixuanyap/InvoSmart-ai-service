@@ -264,6 +264,20 @@ class OllamaClient:
         data = json.loads(content)
         return data if isinstance(data, dict) else {}
 
+    def chat_json(self, system: str, user: str, schema: dict, timeout: float | None = None) -> dict:
+        """One text-only chat call answered as JSON in `schema` (temperature 0)."""
+        reply = self._post("/api/chat", {
+            "model": self.model,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": user}],
+            "stream": False,
+            "format": schema,
+            "options": {"temperature": 0, "num_ctx": 4096},
+            "keep_alive": "10m",
+        }, timeout or self.timeout)
+        content = (reply.get("message") or {}).get("content") or "{}"
+        data = json.loads(content)
+        return data if isinstance(data, dict) else {}
+
     def status(self) -> dict:
         """Is Ollama running, and is the model downloaded?"""
         try:

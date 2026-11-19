@@ -18,7 +18,7 @@ import subprocess
 import sys
 import threading
 import time
-from pathlib import Pathc
+from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -416,6 +416,25 @@ def classify_line(payload: dict) -> dict:
     payload = payload or {}
     return get_model().predict(payload.get("description", ""), payload.get("supplier_name"),
                                payload.get("context"))
+
+
+@app.post("/classify/batch")
+def classify_batch(payload: dict) -> dict:
+    """
+    Codes for all the item lines of one document, with the local LLM as a
+    tie-breaker for the lines the classifier was unsure about (code_llm.py).
+    Called after the review step, so it never slows down reading the receipt.
+    Body: {"items": [{"description": "..."}], "supplier_name": "...",
+           "context": {...}, "use_llm": true}
+    Returns {"items": [prediction, ...] in the same order, "llm": {...report}}.
+    """
+    from .code_llm import classify_batch as _batch
+    payload = payload or {}
+    items = payload.get("items")
+    if not isinstance(items, list):
+        raise HTTPException(400, "items must be a list")
+    return _batch(get_model(), items, payload.get("supplier_name"), payload.get("context"),
+                  use_llm=payload.get("use_llm", True) is not False)
 
 
 # ── Learning from corrections ────────────────────────────────────────────────
