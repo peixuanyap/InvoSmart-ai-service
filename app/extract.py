@@ -297,12 +297,16 @@ _RE_OTHER_DATE = re.compile(r"\b(delivery|due|expiry|expiration|ship(?:ping)?|pa
 
 
 _RE_GLUED_YEAR_TIME = re.compile(r"(\d{4})(\d{1,2}:\d{2})")
+# A label glued to the date that follows it: "Bil19/04/2025", "Date:05.04.25".
+_RE_GLUED_LABEL_DATE = re.compile(r"([A-Za-z:])(\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4})\b")
 
 
 def _unglue_datetime(text: str) -> str:
-    """OCR sometimes glues date and time: "25/08/20261:57:05PM". Re-insert the
-    one missing space so the boundary-anchored date/time patterns still work."""
-    return _RE_GLUED_YEAR_TIME.sub(r"\1 \2", text)
+    """OCR sometimes glues a date to what is printed beside it, dropping the
+    space: to the time ("25/08/20261:57:05PM") or to its label
+    ("Tarikh Bil19/04/2025"). Re-insert the missing space so the
+    boundary-anchored date/time patterns still work."""
+    return _RE_GLUED_LABEL_DATE.sub(r"\1 \2", _RE_GLUED_YEAR_TIME.sub(r"\1 \2", text))
 
 
 def extract_date(result: OcrResult) -> FieldResult:

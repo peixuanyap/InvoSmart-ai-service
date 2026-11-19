@@ -267,6 +267,9 @@ def _left_anchor(val: list[Word], words: list[tuple[Word, int]], taken: set = fr
     for w in row:
         if edge - w.right > (8 * h if not out else 2.5 * h):
             break
+        if not out and not re.search(r"[A-Za-z0-9]", w.text):
+            edge = w.x                    # a lone ":" or "-" between label and value: step over it
+            continue
         if not _labelish(w) or id(w) in taken:
             break
         out.append(w)
