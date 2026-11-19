@@ -62,8 +62,17 @@ def health() -> dict:
     from . import llm
     return {"status": "ok", "classifier_loaded": m.is_loaded, "codes": len(m.codes),
             "ocr_engines": available_engines(), "ocr_default": resolve_engine(),
-            # Local LLM fallback: off unless LLM_ENABLED=1; when on, is Ollama running?
-            "llm": llm.OllamaClient().status() | {"enabled": True} if llm.enabled() else {"enabled": False}}
+            # LLM fallback: off unless LLM_ENABLED=1; when on, the chosen provider's
+            # state (Ollama: running / model downloaded; Gemini: each model ready or resting).
+            # The SERVER's default; each upload may still pick another (GET /llm/options).
+            "llm": llm.default_client().status() | {"enabled": True, "provider": llm.provider()}
+                   if llm.default_client() is not None else {"enabled": False}}
+
+
+@app.get("/llm/options")
+def llm_options() -> dict:
+    """Which LLMs the upload page may offer, and why one cannot be picked."""
+    return _llm.options()
 
 
 @app.post("/debug/compare")
@@ -241,9 +250,12 @@ def debug_view() -> str:
 
 @app.post("/extract")
 async def extract(file: UploadFile = File(...), classify: bool = True,
-                  engine: str | None = None, force: bool = False, page: bool = False) -> dict:
+                  engine: str | None = None, force: bool = False, page: bool = False,
+                  llm: str | None = None) -> dict:
     """
     engine: "rapid" (default when installed), "tesseract", or "auto".
+    llm:    "off", "ollama" or "gemini": the LLM for this read (the switch on
+            the upload page). Left out: the server's default (LLM_ENABLED).
     force:  run the pipeline even on an image the quality gate rejected.
     page:   also return the page for a review screen: the cleaned page image,
             every word with its box (the ids /corrections refers to), and which
@@ -254,15 +266,30 @@ async def extract(file: UploadFile = File(...), classify: bool = True,
         raise HTTPException(413, "File exceeds 10 MB")
     if file.content_type not in ALLOWED:
         raise HTTPException(415, f"Unsupported type {file.content_type}")
+    if llm is not None and llm not in _llm.CHOICES:
+        raise HTTPException(400, f"llm must be one of {', '.join(_llm.CHOICES)}")
     # Reading a receipt takes seconds of CPU. Done here, on the event loop, it
     # would hold up every other request until it finished (a quality check sent
     # alongside would time out), so it runs on a worker thread.
-    return await run_in_threadpool(_extract_sync, raw, file.content_type, classify, engine, force, page)
+    return await run_in_threadpool(_extract_then_forget_choice, raw, file.content_type, classify,
+                                   engine, force, page, llm)
+
+
+def _extract_then_forget_choice(*args) -> dict:
+    """The worker thread is reused for other requests (/health, /classify ...):
+    the choice made for this read must not still be set when they run."""
+    try:
+        return _extract_sync(*args)
+    finally:
+        _llm.set_choice(None)
 
 
 def _extract_sync(raw: bytes, content_type: str, classify: bool, engine: str | None,
-                  force: bool, page: bool) -> dict:
+                  force: bool, page: bool, llm: str | None = None) -> dict:
     t0 = time.perf_counter()
+    # This read's LLM, set on this worker thread on EVERY request (None = the
+    # server's default), so a previous request's choice never carries over.
+    _llm.set_choice(llm)
     # The backend waits AI_SERVICE_TIMEOUT_MS (120 s by default). The LLM step
     # gets only what is left of EXTRACT_BUDGET_S, so a slow model can never
     # turn a finished read into a timeout: past the budget it is skipped.

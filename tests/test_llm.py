@@ -65,7 +65,7 @@ def _v(p, k):
 
 def test_off_by_default_and_never_called():
     p = extract_all(odd_receipt())
-    assert p["llm"] == {"used": False}
+    assert p["llm"] == {"used": False, "choice": "off"}
 
 
 def test_fills_a_missing_field_with_a_value_printed_on_the_page():

@@ -31,6 +31,13 @@ Why it can never put an invented value on an invoice:
 
 Settings (environment variables):
     LLM_ENABLED   1 to switch on (default off)
+    LLM_PROVIDER  "ollama" (default): this local model;  "gemini": Google's
+                  Gemini API, for a server that cannot run a model (see
+                  llm_gemini.py for its settings and the privacy note)
+
+    LLM_ENABLED and LLM_PROVIDER are the DEFAULT. Each /extract may choose for
+    itself (?llm=off|ollama|gemini, the switch on the upload page); a choice
+    is honoured when that provider is available (options()).
     LLM_MODEL     Ollama model name (default "llama3.2" = the 3B model)
     OLLAMA_URL    default http://127.0.0.1:11434
     LLM_TIMEOUT   seconds per receipt (default 90; a 3B model on CPU takes 5-30 s)
@@ -38,6 +45,10 @@ Settings (environment variables):
                   a check failed;  "always": every receipt (slower; for testing)
     LLM_MAX_PAGES how many page pictures a vision model gets (default 3: the
                   first pages and the last, where the totals are)
+    LLM_DEBUG     1 prints every step of the LLM part to this terminal: why it
+                  was (not) asked, the model, the exact text sent, the picture
+                  sizes, the raw answer, and what was accepted or rejected.
+                  It prints invoice text: for testing on your own machine only.
     LLM_VISION    "auto" (default): send the PAGE IMAGE as well as the OCR text
                   when the model can see (Ollama reports the "vision"
                   capability: llama3.2-vision, gemma3, qwen2.5vl, llava …);
@@ -64,6 +75,34 @@ import urllib.error
 import urllib.request
 
 log = logging.getLogger("invosmart.llm")
+
+
+def env(name: str, default: str = "") -> str:
+    """A setting with stray spaces and quotes around it removed: `set X="a,b"`
+    in Command Prompt keeps the quotes, and Google refuses a quoted API key."""
+    v = (os.getenv(name, default) or "").strip()
+    return v.strip("\"'").strip()
+
+
+# ── LLM_DEBUG=1: a step-by-step trace in the ai-service terminal ─────────────
+_trace_log = logging.getLogger("invosmart.llm.trace")
+
+
+def debugging() -> bool:
+    return env("LLM_DEBUG", "0").lower() in ("1", "true", "yes")
+
+
+def trace(msg: str, *args) -> None:
+    """Printed only with LLM_DEBUG=1 (to stderr, which uvicorn shows)."""
+    if not debugging():
+        return
+    if not _trace_log.handlers:
+        h = logging.StreamHandler()
+        h.setFormatter(logging.Formatter("[LLM] %(message)s"))
+        _trace_log.addHandler(h)
+        _trace_log.setLevel(logging.INFO)
+        _trace_log.propagate = False
+    _trace_log.info(msg, *args)
 
 # Field -> what the model is told it is. Only fields that are COPIED from the
 # page; codes (payment mode, tax type, classification) stay with the rules.
@@ -300,8 +339,83 @@ def set_llm(client) -> None:
     _OVERRIDE = client
 
 
+CHOICES = ("off", "ollama", "gemini")
+
+
+def set_choice(choice: str | None) -> None:
+    """This request's LLM: "off", "ollama", "gemini", or None for the default
+    (LLM_ENABLED / LLM_PROVIDER). Per worker thread, like the time budget;
+    /extract sets it on every request, so one request's choice never leaks
+    into the next one served by the same thread."""
+    _budget.choice = choice if choice in CHOICES else None
+
+
+def choice() -> str | None:
+    return getattr(_budget, "choice", None)
+
+
+def _env_enabled() -> bool:
+    return env("LLM_ENABLED", "0").lower() in ("1", "true", "yes")
+
+
+def default_client():
+    """The server's own LLM (LLM_ENABLED / LLM_PROVIDER), whatever any request chose: for /health."""
+    if not _env_enabled():
+        return None
+    if provider() == "gemini":
+        from .llm_gemini import GeminiClient
+        return GeminiClient()
+    return OllamaClient()
+
+
 def enabled() -> bool:
-    return _OVERRIDE is not None or os.getenv("LLM_ENABLED", "0").lower() in ("1", "true", "yes")
+    if _OVERRIDE is not None:
+        return True
+    c = choice()
+    if c is not None:
+        return c != "off"
+    return _env_enabled()
+
+
+def default_choice() -> str:
+    """What the upload page starts on: the server's own setting."""
+    return provider() if _env_enabled() else "off"
+
+
+def options() -> dict:
+    """
+    Which LLMs this server can use now, for the switch on the upload page.
+    Ollama: running and its model downloaded. Gemini: a key and model names set.
+    The reason says why one cannot be picked; nothing secret is returned.
+    """
+    ollama = OllamaClient()
+    st = ollama.status()
+    if not st.get("reachable"):
+        o = {"id": "ollama", "available": False, "model": ollama.model,
+             "reason": "Ollama is not running on this server"}
+    elif not st.get("model_downloaded"):
+        o = {"id": "ollama", "available": False, "model": ollama.model,
+             "reason": f"The model {ollama.model} is not downloaded (ollama pull {ollama.model})"}
+    else:
+        o = {"id": "ollama", "available": True, "model": ollama.model, "reason": None}
+
+    from .llm_gemini import GeminiClient
+    g = GeminiClient().status()
+    if not g["key_set"]:
+        gm = {"id": "gemini", "available": False, "reason": "No Gemini API key is set on this server"}
+    elif not g["models"]:
+        gm = {"id": "gemini", "available": False, "reason": "No Gemini model is named (GEMINI_MODELS)"}
+    elif all(m["state"] == "resting" for m in g["models"]):
+        gm = {"id": "gemini", "available": False,
+              "reason": "Every Gemini model is out of quota for now (until " +
+                        min(m.get("until", "") for m in g["models"]) + ")"}
+    else:
+        gm = {"id": "gemini", "available": True, "reason": None}
+    gm["models"] = g["models"]
+    gm["sends_image"] = g["sends_image"]
+
+    return {"default": default_choice(),
+            "options": [{"id": "off", "available": True, "reason": None}, o, gm]}
 
 
 def wants_image() -> bool:
@@ -332,10 +446,21 @@ def time_left() -> float | None:
     return None if d is None else d - time.perf_counter()
 
 
+def provider() -> str:
+    """Which LLM: "ollama" (default, local) or "gemini" (Google's API)."""
+    p = env("LLM_PROVIDER", "ollama").lower()
+    return p if p in ("ollama", "gemini") else "ollama"
+
+
 def get_llm():
     if _OVERRIDE is not None:
         return _OVERRIDE
-    return OllamaClient() if enabled() else None
+    if not enabled():
+        return None
+    if (choice() or provider()) == "gemini":
+        from .llm_gemini import GeminiClient
+        return GeminiClient()
+    return OllamaClient()
 
 
 # ── Checking an answer against the page ─────────────────────────────────────
@@ -462,28 +587,55 @@ def _prefix_before(line: str, forms: list[str]) -> str:
 
 
 def should_run(field_map: dict, checks: list) -> bool:
+    return bool(why_run(field_map, checks))
+
+
+def why_run(field_map: dict, checks: list) -> str:
+    """Why the LLM is asked on this receipt ("" = it is not needed)."""
     if os.getenv("LLM_MODE", "fallback").lower() == "always":
-        return True
-    if any(not c.ok for c in checks):
-        return True
+        return "LLM_MODE=always"
+    failed = [c.name for c in checks if not c.ok]
+    if failed:
+        return "a check failed: " + ", ".join(failed)
     for k in list(TEXT_FIELDS)[:7] + ["total_payable"]:      # the fields an invoice cannot do without
         f = field_map.get(k)
         if k in ("registration_no", "tin", "sst", "supplier_phone", "buyer_phone"):
             continue                                        # often legitimately not printed
-        if f is None or not f.value or f.confidence < UNSURE_BELOW:
-            return True
-    return False
+        if f is None or not f.value:
+            return f"{k} is missing"
+        if f.confidence < UNSURE_BELOW:
+            return f"{k} is unsure ({round(f.confidence)} < {UNSURE_BELOW})"
+    return ""
 
 
 def apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise) -> dict:
+    """_apply, with which LLM this read was set to use ("off", "ollama", "gemini")."""
+    c = choice() or (default_choice() if _OVERRIDE is None else "test")
+    trace("── choice: %s (%s)", c, "from the upload page" if choice() else "server default")
+    report = _apply(result, field_map, checks, field_cls, check_cls, normalise)
+    report["choice"] = c
+    if debugging():
+        for k in ("filled", "replaced", "agree", "disagree", "rejected"):
+            if report.get(k):
+                trace("%-9s %s", k + ":", report[k])
+        trace("── result: %s", "used" if report.get("used") else
+              (report.get("skipped") or report.get("error") or "not used"))
+    return report
+
+
+def _apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise) -> dict:
     """Merge the LLM's answer into field_map. `normalise(field, value)` turns a
     raw value into the field's normal form (the same function the layout model
     uses), so "3 Jan 2025" and "2025-01-03" compare equal."""
     client = get_llm()
     if client is None:
+        trace("LLM is off for this read")
         return {"used": False}
-    if not should_run(field_map, checks):
+    reason = why_run(field_map, checks)
+    if not reason:
+        trace("not asked: every key field was read confidently")
         return {"used": False, "skipped": "every key field was read confidently"}
+    trace("asked because %s; client: %s", reason, type(client).__name__)
     lines = [l.text for l in result.lines]
     # A model that can see also gets the page picture (see the note at the top).
     images: list[str] = []
@@ -500,11 +652,16 @@ def apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise
     # Only a budgeted call (from /extract) passes a timeout; other callers keep
     # the client's own LLM_TIMEOUT.
     kw = {"timeout": timeout} if left is not None else {}
+    if debugging():
+        trace("system prompt: %s", "VISION_PROMPT" if images else "SYSTEM_PROMPT")
+        trace("text sent (%d OCR lines):\n%s", len(lines), build_prompt(lines))
+        trace("pictures sent: %s", ", ".join(f"{len(b) * 3 // 4 // 1024} KB" for b in images) or "none")
     try:
         if images:
             answer = client.extract(lines, image_b64=images, **kw)
         else:
             answer = client.extract(lines, **kw)
+        trace("raw answer (%d ms): %s", round((time.perf_counter() - t0) * 1000), json.dumps(answer, ensure_ascii=False))
     except TimeoutError:
         return {"used": False, "error": f"the LLM took longer than {round(timeout or 0)} s — returned without it"}
     except urllib.error.URLError as e:
@@ -514,8 +671,11 @@ def apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise
     except ConnectionError as e:
         return {"used": False, "error": f"Ollama not reachable: {str(e)[:150]}"}
     except Exception as e:                                   # a bad reply never breaks extraction
+        trace("failed: %s", e)
         return {"used": False, "error": str(e)[:200]}
-    report = {"used": True, "model": getattr(client, "model", "?"), "image_sent": bool(images),
+    report = {"used": True, "provider": "gemini" if hasattr(client, "last_model") else "ollama",
+              "model": getattr(client, "last_model", None) or getattr(client, "model", "?"),
+              "image_sent": bool(images),
               "images_sent": len(images),
               "ms": round((time.perf_counter() - t0) * 1000),
               "filled": [], "agree": [], "replaced": [], "disagree": [], "rejected": []}

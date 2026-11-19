@@ -23,10 +23,12 @@ def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("KIE_OWN_DIR", str(tmp_path / "store" / "own"))
     kie_model.set_kie_model(None)
     llm.set_llm(None)
+    llm.set_choice(None)
     old_store = memory._store
     memory._store = memory.LearningStore(tmp_path / "store" / "learning.json",
                                          tmp_path / "store" / "corrections.jsonl")
     yield
     kie_model.set_kie_model(None)
     llm.set_llm(None)
+    llm.set_choice(None)
     memory._store = old_store

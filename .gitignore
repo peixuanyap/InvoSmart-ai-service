@@ -36,3 +36,5 @@ kie/data/
 models/kie/
 
 export.json
+
+.env

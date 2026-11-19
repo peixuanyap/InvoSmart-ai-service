@@ -139,3 +139,118 @@ What does not change: a value is accepted only if it is printed on the page
 (found in the OCR text), and money is decided by the arithmetic. The image
 helps the model choose the right printed text for each field; it cannot add
 text the OCR did not find.
+
+
+## Gemini instead of Ollama (for a deployed server)
+
+A small hosting plan (Render's free or starter plans) has no room to run a model, so Ollama
+cannot be deployed there. Google's Gemini API runs the model on Google's servers
+instead: the ai-service only sends it the receipt over HTTPS. Everything above
+still applies: it runs last, only for fields that are missing or unsure, a value
+is accepted only if it is printed on the page, and money is decided by the
+arithmetic.
+
+**Privacy first.** On Google's free tier, what is sent may be used to improve
+Google's products and may be read by human reviewers. Use it only with sample or
+fictional invoices (the demo, the viva), never with a real company's documents:
+they carry names, MyKad numbers and TINs (PDPA). With billing switched on (paid
+tier), Google does not use the content to improve its products.
+
+1. Create an API key in Google AI Studio (aistudio.google.com, "Get API key").
+   Note the model names it lists for your key and their free limits.
+2. Set these (PowerShell shown; on Render, add them under Environment):
+
+```
+$env:LLM_ENABLED="1"
+$env:LLM_PROVIDER="gemini"
+$env:GEMINI_API_KEY="<your key>"
+$env:GEMINI_MODELS="gemini-3.8-flash,gemini-3.5-flash-lite"
+uvicorn app.main:app --reload --port 8001
+```
+
+3. Open http://127.0.0.1:8001/health. It shows each model as `ready` or
+   `resting` (with why and until when), never the key.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LLM_PROVIDER` | `ollama` | `gemini` to use Google's Gemini API |
+| `GEMINI_API_KEY` | (none) | The key from AI Studio. Keep it out of Git and out of the code |
+| `GEMINI_MODELS` | (none) | Models to try in order, comma-separated (the names AI Studio lists) |
+| `LLM_SEND_IMAGE` | `1` | `0` sends the OCR text only, not the page picture |
+| `GEMINI_URL` | Google's v1beta API | Only changed by the tests |
+
+**When a model runs out.** Each model has its own free quota. The ai-service
+tries the models in the order given; when one answers "out of quota" (HTTP 429)
+or "busy" (503), the next one is tried, and the tired model rests so later
+receipts skip it:
+
+| Google's answer | The model rests |
+|---|---|
+| per-minute limit | for the delay Google gives (else 60 s) |
+| daily limit | until Google's reset at midnight Pacific time (3 or 4 pm in Malaysia) |
+| busy (503) | 30 s |
+| model not found (404) | 6 hours (check the name in `GEMINI_MODELS`) |
+
+A wrong or blocked key (401/403) stops at once, since another model would get the
+same answer. When no model can answer, the receipt is read without the LLM, as
+with `LLM_ENABLED=0`, and `llm.error` in the `/extract` response says why.
+
+One key and one project only: using several keys or projects to get around the
+free limits is against Google's terms.
+
+
+## Choosing per document (the switch on the upload page)
+
+The upload page has an **AI reading** switch: Off / Ollama / Gemini. Each upload
+uses the one picked (`/extract?llm=off|ollama|gemini`); `LLM_ENABLED` and
+`LLM_PROVIDER` only decide what the switch starts on.
+
+A choice can be picked only when this server can use it, which
+`GET /llm/options` reports (the backend's `GET /api/ai/llm-options`):
+
+| Option | Can be picked when | Otherwise the page says |
+|---|---|---|
+| Off | always | |
+| Ollama | Ollama is running and `LLM_MODEL` is downloaded | "Ollama is not running on this server" |
+| Gemini | `GEMINI_API_KEY` and `GEMINI_MODELS` are set, and a model is not resting | "No Gemini API key is set" / "out of quota until …" |
+
+So on Render (no Ollama), set only the Gemini settings: Off and Gemini are offered,
+Ollama is greyed out. Picking Gemini shows a reminder that the document goes to
+Google. The review step says which LLM read the document, which fields it filled
+(tagged **AI**), and offers **Read again with** another choice.
+
+
+## Seeing what the LLM is sent (`LLM_DEBUG=1`)
+
+Add `LLM_DEBUG=1` to the ai-service settings (or `$env:LLM_DEBUG="1"`) and restart.
+Every read then prints its LLM steps in the ai-service terminal, lines starting `[LLM]`:
+
+```
+[LLM] ── choice: gemini (from the upload page)
+[LLM] asked because buyer_name is missing; client: GeminiClient
+[LLM] text sent (7 OCR lines):  ...the numbered OCR lines and the list of keys asked for...
+[LLM] pictures sent: 118 KB
+[LLM] gemini gemini-3.8-flash: POST .../models/gemini-3.8-flash:generateContent (with JSON schema, timeout 90 s)
+[LLM] gemini gemini-3.8-flash: HTTP 429 You exceeded your current quota.
+[LLM] gemini gemini-3.5-flash-lite: answered
+[LLM] raw answer (2140 ms): {"buyer_name": "...", ...}
+[LLM] filled:   [{'field': 'buyer_name', ...}]
+[LLM] rejected: [{'field': ..., 'why': 'not printed on the page'}]
+[LLM] ── result: used
+```
+
+It prints invoice text, so use it on your own machine only, not on Render. The API key is
+never printed (it travels in a request header). Without `LLM_DEBUG` nothing is printed.
+
+Other ways to see whether the LLM is on:
+
+| Where | Shows |
+|---|---|
+| The review step | which LLM read the document, the fields it filled (tagged **AI**), or why it was not needed |
+| `GET /llm/options` | what the upload page's switch may offer now, and why an option is greyed out |
+| `GET /health` | the server's DEFAULT (`LLM_ENABLED` / `LLM_PROVIDER`), and for Gemini each model's state and a `key_hint` such as `AIza…x7 (39 characters)` to spot a wrongly pasted key |
+
+**Quotes.** Write settings without quotes in Command Prompt (`set GEMINI_MODELS=a,b`);
+`set X="a,b"` keeps the quotes as part of the value. The ai-service now strips them
+anyway, but `key_hint` showing a `"` means the key was pasted with quotes.
+
