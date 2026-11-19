@@ -18,13 +18,18 @@ Why it can never put an invented value on an invoice:
      reports no reliable probability). Evidence = the value is printed next to
      a label for that field ("PO No:", "Date:", a SUPPLIER heading, a legal
      suffix such as SDN BHD):
-        agrees with the rules                     rules' confidence + 5
+        agrees with the rules                     rules' confidence + 5 (at least 80 if labelled)
         rules empty, printed WITH a label         filled at 80 (quick check)
         rules empty, printed, no label            filled at 70 (must check)
-        rules UNSURE (< 75), LLM differs, printed
-          WITH a label                            REPLACES the rules' value at 78;
-                                                  the rules' value stays a candidate
-        rules sure (>= 75), LLM differs           rules kept; LLM value is a candidate
+        they DISAGREE: weighed by evidence (_arbitrate), not by the rules' score:
+          rules' value taught by the user         rules kept
+          rules' value cannot be the field        LLM (80 labelled / 72)
+          only the LLM's value is labelled        LLM (78 if rules unsure, else 72)
+          only the rules' value is labelled       rules kept
+          both or neither labelled                rules kept, at most 74
+        Every disagreement ends below 75 (checked); the other value stays a candidate.
+     A value that cannot be its field (fits_field: an email as a name ...) is
+     never used, and a rules value like that is flagged first (demote_misfits).
   4. Money is decided by the arithmetic checks, never by the LLM. If it reads
      a different total that IS printed on the page, that becomes a failed
      check ("llm_agrees_total_payable") and the receipt goes to review.
@@ -158,6 +163,9 @@ REPLACE_CONF = 78.0        # replaced an unsure rules value, with label evidence
 MONEY_FILL_CONF = 60.0
 AGREE_BONUS = 5.0
 UNSURE_BELOW = 75.0
+CONTESTED_CONF = 72.0      # two readers disagree and the LLM had the better evidence: chosen, but checked
+MISFIT_CONF = 35.0         # a value that cannot be that field (an email as a name): kept, but flagged
+TAUGHT_SOURCES = ("memory", "template")   # what YOU taught (supplier memory, a learned layout): never overruled
 MAX_LINES = 150           # a long folio is cut; the header and totals are what matter
 MAX_CHARS = 7000
 
@@ -482,6 +490,9 @@ _MONTHS = ("january", "february", "march", "april", "may", "june", "july", "augu
            "october", "november", "december")
 _MALAY = ("januari", "februari", "mac", "april", "mei", "jun", "julai", "ogos", "september",
           "oktober", "november", "disember")
+# Printed short: "Jul 13th, 2021", "13 Okt 2025", "Sept 3 2024".
+_SHORT = (("jan",), ("feb",), ("mar", "mac"), ("apr",), ("may", "mei"), ("jun",), ("jul",),
+          ("aug", "ogo"), ("sep", "sept"), ("oct", "okt"), ("nov",), ("dec", "dis"))
 
 
 def _spelled_dates(iso: str) -> list[str]:
@@ -494,7 +505,7 @@ def _spelled_dates(iso: str) -> list[str]:
         return []
     suffix = "th" if 11 <= d <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(d % 10, "th")
     out = []
-    for name in (_MONTHS[mo - 1], _MALAY[mo - 1]):
+    for name in (_MONTHS[mo - 1], _MALAY[mo - 1], *_SHORT[mo - 1]):
         for day in (str(d), f"{d:02d}", f"{d}{suffix}"):
             out += [f"{day} {name} {y}", f"{name} {day} {y}"]
     return out
@@ -532,6 +543,73 @@ def _as_money(v) -> float | None:
         return round(abs(float(re.sub(r"[^\d.\-]", "", str(v)))), 2)     # "$957", "RM 12.50", "€87"
     except ValueError:
         return None
+
+
+# ── Does a value look like the field it is in? ─────────────────────────────
+_RE_EMAIL = re.compile(r"[\w.+-]+@[\w-]+\.[\w.]+")
+_RE_URL = re.compile(r"(?i)\b(?:https?://|www\.)\S+|\b[\w-]+\.(?:com|net|org|my|io|co)(?:\.[a-z]{2})?\b")
+_RE_PHONEISH = re.compile(r"^[\s+()\-./\d]{7,}$")
+NAME_FIELDS = ("supplier_name", "buyer_name", "shipping_name")
+# Words that only ever LABEL something: a "name" made of nothing else is a label.
+_LABEL_WORDS = {"invoice", "inv", "invois", "no", "num", "number", "date", "tarikh", "bill", "billed", "to",
+                "ship", "sold", "customer", "buyer", "seller", "supplier", "name", "nama", "tel", "phone",
+                "address", "alamat", "total", "subtotal", "tax", "receipt", "resit", "ref", "due", "page",
+                "kepada", "pelanggan", "description", "qty", "amount", "terms", "of", "the", "and"}
+
+
+def fits_field(field: str, value) -> tuple[bool, str]:
+    """
+    (True, "") when `value` could be this field; else (False, why). Shape only,
+    never meaning: it stops an email being taken as a name, not a wrong name.
+    """
+    v = str(value or "").strip()
+    if not v:
+        return False, "empty"
+    letters = len(re.findall(r"[A-Za-z]", v))
+    digits = len(re.findall(r"\d", v))
+    if field in NAME_FIELDS:
+        if _RE_EMAIL.search(v):
+            return False, "an email address, not a name"
+        if _RE_URL.fullmatch(v.strip()) or (_RE_URL.search(v) and letters < 12):
+            return False, "a web address, not a name"
+        if _RE_PHONEISH.match(v):
+            return False, "a phone number, not a name"
+        if letters < 2:
+            return False, "no letters"
+        words = re.findall(r"[a-z]+", v.lower())
+        if words and all(w in _LABEL_WORDS for w in words):
+            return False, "a label, not a name"
+    elif field in ("supplier_phone", "buyer_phone"):
+        if _RE_EMAIL.search(v) or not (7 <= digits <= 16) or letters > 3:
+            return False, "not a phone number"
+    elif field == "tin":
+        if not re.fullmatch(r"(?:[A-Z]{1,2}\d{8,12}|EI\d{11}|\d{12})", re.sub(r"[\s-]", "", v.upper())):
+            return False, "not a TIN"
+    elif field == "invoice_number":
+        if digits == 0 or _RE_EMAIL.search(v) or len(v) > 40:
+            return False, "not a document number"
+    elif field in ("supplier_address", "buyer_address", "shipping_address"):
+        if _RE_EMAIL.fullmatch(v) or letters < 4:
+            return False, "not an address"
+    return True, ""
+
+
+def demote_misfits(field_map: dict) -> list[dict]:
+    """
+    Before the LLM step (and with no LLM at all): a value the rules read that
+    cannot be its field keeps its place but drops to MISFIT_CONF, so the review
+    flags it and a labelled LLM value may replace it. Returns what was demoted.
+    """
+    out = []
+    for key in NAME_FIELDS + ("supplier_phone", "buyer_phone", "tin", "invoice_number"):
+        f = field_map.get(key)
+        if f is None or not f.value or f.source in TAUGHT_SOURCES:
+            continue
+        ok, why = fits_field(key, f.value)
+        if not ok and f.confidence > MISFIT_CONF:
+            f.confidence = MISFIT_CONF
+            out.append({"field": key, "value": f.value, "why": why})
+    return out
 
 
 # Words that label each field on a document. Evidence that a printed value IS
@@ -606,6 +684,35 @@ def why_run(field_map: dict, checks: list) -> str:
         if f.confidence < UNSURE_BELOW:
             return f"{k} is unsure ({round(f.confidence)} < {UNSURE_BELOW})"
     return ""
+
+
+def _arbitrate(field: str, f, value: str, llm_labelled: bool, lines: list[str]) -> tuple[str, float, str]:
+    """
+    The rules read f.value, the LLM read `value` (printed on the page), and
+    they differ. Returns (winner, confidence, why). In order:
+
+      1. A value YOU taught (supplier memory, a learned layout) is kept.
+      2. A value that cannot be the field loses to one that can
+         (an email address read as a buyer name).
+      3. A value printed beside a label for the field beats one that is not.
+      4. Both labelled, or neither: the rules' value stays.
+    Every real disagreement ends below the review line (< 75), so you are
+    asked to check it instead of one reader winning silently. The other value
+    stays a choice in the review either way.
+    """
+    if f.source in TAUGHT_SOURCES:
+        return "rules", f.confidence, "learned from your corrections"
+    rules_fits, rules_why = fits_field(field, f.value)
+    if not rules_fits:
+        return "llm", FILL_LABELLED_CONF if llm_labelled else CONTESTED_CONF, f"the rules' value is {rules_why}"
+    rules_labelled = has_label(field, f.value, lines)
+    if llm_labelled and not rules_labelled:
+        if f.confidence < UNSURE_BELOW:
+            return "llm", REPLACE_CONF, "printed beside its label; the rules were unsure"
+        return "llm", CONTESTED_CONF, "printed beside its label; the rules' value is not"
+    if rules_labelled and not llm_labelled:
+        return "rules", min(f.confidence, 95.0), "the rules' value is printed beside its label"
+    return "rules", min(f.confidence, UNSURE_BELOW - 1), "both are printed; please check"
 
 
 def apply(result, field_map: dict, checks: list, field_cls, check_cls, normalise) -> dict:
@@ -695,24 +802,35 @@ def _apply(result, field_map: dict, checks: list, field_cls, check_cls, normalis
             report["rejected"].append({"field": field, "value": raw, "why": f"already read as {owner}"})
             continue
         labelled = has_label(field, raw, lines) or has_label(field, value, lines)
+        llm_fits, llm_why = fits_field(field, value)
+        if not llm_fits:
+            report["rejected"].append({"field": field, "value": raw, "why": llm_why})
+            continue
         if f.value and _alnum(f.value) == _alnum(value):
-            f.confidence = min(95.0, f.confidence + AGREE_BONUS)
+            # Two readers agree. With a label behind it that is strong evidence.
+            f.confidence = min(95.0, max(f.confidence + AGREE_BONUS, FILL_LABELLED_CONF if labelled else 0.0))
             report["agree"].append(field)
-        elif not f.value:
+            continue
+        if not f.value:
             conf = FILL_LABELLED_CONF if labelled else FILL_CONF
             field_map[field] = field_cls(field, value, conf, "llm", [value])
             report["filled"].append({"field": field, "value": value, "label_evidence": labelled})
-        elif labelled and f.confidence < UNSURE_BELOW:
-            # The rules were unsure; the LLM's value is printed AND labelled.
+            continue
+
+        # They disagree. Weigh the EVIDENCE, not the rules' own score: the
+        # LLM's value is already proven printed on the page (above).
+        winner, conf, why = _arbitrate(field, f, value, labelled, lines)
+        if winner == "llm":
             old = [f.value] + [c for c in f.candidates if c and c != f.value]
-            field_map[field] = field_cls(field, value, REPLACE_CONF, "llm",
+            field_map[field] = field_cls(field, value, conf, "llm",
                                          [value] + [c for c in old if c != value][:2])
-            report["replaced"].append({"field": field, "rules": f.value, "llm": value})
+            report["replaced"].append({"field": field, "rules": f.value, "llm": value, "why": why})
         else:
             if value not in f.candidates:
                 f.candidates = f.candidates + [value]
+            f.confidence = min(f.confidence, conf)
             report["disagree"].append({"field": field, "rules": f.value, "llm": value,
-                                       "label_evidence": labelled})
+                                       "label_evidence": labelled, "kept": "rules", "why": why})
 
     for field in MONEY_FIELDS:
         amount = None if blank(answer.get(field)) else _as_money(answer.get(field))

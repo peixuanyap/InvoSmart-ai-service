@@ -6,16 +6,29 @@ supplier memory, the learned templates and the layout model all missed. It is
 
 ## What it does, and what it may not do
 
-- **Runs locally.** It runs on the same machine as the AI service (your PC
-  while developing, the InvoSmart server once deployed). Invoice data is
-  never sent to an outside AI company, and there is no per-request fee.
-- **Only fills gaps.** A field the rules left empty is filled at confidence
-  70 with source `llm`, which is below the review line, so the user always
-  checks it.
-- **Confirms.** When the LLM agrees with the rules, the confidence goes up
-  by 5.
-- **Never overwrites.** A value the rules read stays. If the LLM disagrees,
-  its value is added as a candidate.
+- **Runs locally with Ollama** (your PC, or a server that can hold a model): invoice
+  data stays on that machine. **Gemini** sends it to Google (see the Gemini section).
+- **Fills gaps.** A field the rules left empty is filled at 80 when the value is
+  printed beside a label for that field, 70 when it is not (source `llm`).
+- **Confirms.** When the LLM agrees with the rules, the confidence goes up by 5,
+  and to at least 80 when a label backs it.
+- **Weighs disagreements by evidence**, not by the rules' own score (the LLM's
+  value has already been proven printed on the page):
+
+  | Situation | Kept | Confidence |
+  |---|---|---|
+  | The rules' value was **taught by you** (supplier memory, a learned layout) | rules | unchanged |
+  | The rules' value **cannot be the field** (an email or a label word as a name) | LLM | 80 labelled / 72 |
+  | Only the LLM's value is **printed beside its label** ("Bill to", "Ref Code") | LLM | 78 if the rules were unsure, else 72 |
+  | Only the rules' value is beside its label | rules | unchanged |
+  | Both labelled, or neither | rules | at most 74 |
+
+  Every real disagreement ends below the review line (75), so the user is asked to
+  check it; the other reading stays a choice in the review.
+- **Checks shape.** A value that cannot be its field is never used: an email,
+  website or phone number as a name, a label ("Invoice No") as a name, letters as a
+  phone number, a malformed TIN. A rules value like that is flagged (35) even with
+  the LLM off (`llm.misfits`).
 - **Never invents.** Every value must be printed on the receipt, or it is
   rejected and listed in `llm.rejected`.
 - **Never decides money.** Amounts must pass the arithmetic checks. A

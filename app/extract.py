@@ -769,6 +769,8 @@ def _name_under_heading(result: OcrResult, heading: Line) -> str | None:
         if below.top < heading.bottom - 2 or abs(below.left - heading.left) > tol:
             continue                                         # the other column
         text = clean_name(below.text)
+        if "@" in below.text or re.search(r"(?i)\bwww\.|https?://", below.text):
+            continue                                         # an email / website line: the name may be next
         if _RE_LABELLED.match(below.text) or not re.search(r"[A-Za-z]{2}", text) \
                 or re.search(r"\d{3,}", text) or _items.ADDRESS_LIKE.search(text):
             return None                                      # an address or a phone: no name printed
@@ -1616,7 +1618,12 @@ def extract_all(result: OcrResult, already_prepared: bool = False, keep_snapshot
     kie_report = _apply_kie(result, field_map, checks)
     # Last resort: a local LLM (Ollama), off unless LLM_ENABLED=1. It only fills
     # gaps with values printed on the page; see llm.py.
+    # A rules value that cannot be its field (an email read as the buyer's
+    # name) is flagged first, with or without an LLM.
+    misfits = _llm.demote_misfits(field_map)
     llm_report = _llm.apply(result, field_map, checks, FieldResult, _items.Check, _model_value)
+    if misfits:
+        llm_report["misfits"] = misfits
     # The seller's address is found under the seller's name: if a later stage
     # named the seller differently (a learned layout, the LLM), look again.
     if not field_map["supplier_address"].value and field_map["supplier_name"].value \

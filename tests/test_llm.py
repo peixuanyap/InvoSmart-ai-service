@@ -228,10 +228,31 @@ def test_an_unsure_rules_value_is_replaced_when_the_llm_value_is_printed_with_it
     assert "47300" in f.candidates and rep["replaced"][0]["rules"] == "47300"
 
 
-def test_a_sure_rules_value_is_never_replaced():
+def test_a_labelled_llm_value_beats_a_sure_but_unlabelled_rules_value_and_is_checked():
+    # The rules took the postcode "47300" as the invoice number (sure, 90, no label);
+    # the LLM read "50021" after "Ref Code". Evidence wins, but below the review line.
     rep, fm = _merge({"invoice_number": "50021"}, _fm(invoice_number=("47300", 90)))
-    assert fm["invoice_number"].value == "47300" and "50021" in fm["invoice_number"].candidates
-    assert rep["disagree"] and not rep["replaced"]
+    f = fm["invoice_number"]
+    assert f.value == "50021" and f.confidence == llm.CONTESTED_CONF < llm.UNSURE_BELOW
+    assert "47300" in f.candidates                       # still a choice in the review
+    assert rep["replaced"][0]["why"].startswith("printed beside its label")
+
+
+def test_a_value_you_taught_is_never_replaced():
+    from app.extract import FieldResult
+    fm = _fm()
+    fm["invoice_number"] = FieldResult("invoice_number", "47300", 90, "template", ["47300"])
+    rep, fm = _merge({"invoice_number": "50021"}, fm)
+    assert fm["invoice_number"].value == "47300" and fm["invoice_number"].confidence == 90
+    assert rep["disagree"][0]["why"] == "learned from your corrections" and not rep["replaced"]
+
+
+def test_two_unlabelled_readings_keep_the_rules_but_ask_you_to_check():
+    # "MILO 1KG" and "GARDENIA BREAD" are both printed, neither beside a buyer label.
+    rep, fm = _merge({"buyer_name": "GARDENIA BREAD"}, _fm(buyer_name=("MILO 1KG", 88)))
+    f = fm["buyer_name"]
+    assert f.value == "MILO 1KG" and f.confidence < llm.UNSURE_BELOW
+    assert "GARDENIA BREAD" in f.candidates and rep["disagree"][0]["kept"] == "rules"
 
 
 def test_a_printed_value_without_a_label_is_filled_lower():
