@@ -38,3 +38,9 @@ models/kie/
 export.json
 
 .env
+# ── Secrets and exported data ────────────────────────────────────────────────
+# (.env itself is listed above.) Any other .env.* file holds settings too.
+.env.*
+# python -m app.persist export: learned data, which includes receipt text.
+export-*/
+learning-backup/

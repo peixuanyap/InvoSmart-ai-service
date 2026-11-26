@@ -1,0 +1,21 @@
+# Exact versions for the deployed ai-service (Dockerfile), the same as the
+# venv this service was developed and tested in (Python 3.14). The classifier
+# in models/ was trained with scikit-learn 1.9.x: keep that version, or retrain.
+# Local development keeps using requirements.txt.
+fastapi==0.162.2
+starlette==1.10.0
+uvicorn[standard]==0.54.0
+python-multipart==0.0.33
+pydantic==2.14.3
+opencv-python-headless==5.0.0.93
+numpy==2.5.4
+pillow==13.0.0
+rapidocr==3.10.0
+onnxruntime==1.31.1
+pymupdf==2.1
+scikit-learn==1.9.1
+scipy==1.18.1
+pandas==3.1.1
+joblib==1.6.0
+# Learning kept in Postgres (AI_DATABASE_URL, app/persist.py)
+psycopg[binary]>=3.2,<4

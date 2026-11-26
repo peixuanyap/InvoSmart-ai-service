@@ -1,0 +1,22 @@
+# Only app/, kie/schema.py, models/classification_* and requirements-deploy.txt
+# go into the image (see Dockerfile). Everything else stays out, above all
+# receipts, learned data, the virtual environment and secrets.
+venv/
+ls-venv/
+.env
+.env.*
+data/
+samples/
+evaluate/
+models/kie/
+kie/data/
+tests/
+train/
+**/__pycache__/
+.git/
+.pytest_cache/
+/*.png
+/*.jpg
+/*.pdf
+export.json
+compare.html

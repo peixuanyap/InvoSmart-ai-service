@@ -1,0 +1,22 @@
+# gcloud run deploy --source . uploads this folder. Only what the Dockerfile
+# needs goes up: receipts, learned data, the venv and .env never leave the PC.
+# (Git-style patterns: a leading / means "at the top of this folder only".)
+/venv/
+/ls-venv/
+.env
+.env.*
+/data/
+/samples/
+/evaluate/
+/models/kie/
+/kie/data/
+/tests/
+/train/
+__pycache__/
+/.git/
+/.pytest_cache/
+/*.png
+/*.jpg
+/*.pdf
+/export.json
+/compare.html

@@ -4,7 +4,8 @@ Reads a receipt or invoice (photo, screenshot or PDF) and returns the fields
 an LHDN e-invoice needs: supplier, TIN, registration and SST numbers, invoice
 number, date, buyer, line items, tax, discounts and totals. Every field comes
 back with a confidence score and a readiness score for the whole document.
-Python + FastAPI, fully local, with no paid API.
+Python + FastAPI. It runs fully on your PC with no paid API; an LLM (Ollama on
+your PC, or Google's Gemini) is optional and chosen per upload.
 
 ## How a receipt is read
 
@@ -18,7 +19,7 @@ Python + FastAPI, fully local, with no paid API.
 | 6 | `app/memory.py` | Supplier memory: a confirmed TIN, SST and so on are filled in next time |
 | 7 | `app/learning.py` | Learns a layout from the user's corrections: where each value sits, bill labels, item columns |
 | 8 | `app/kie_model.py` | Layout model (LiLT), if one is trained into `models/kie` |
-| 9 | `app/llm.py` | Local LLM (Ollama + Llama 3.2), only if switched on; fills gaps only |
+| 9 | `app/llm.py`, `app/llm_gemini.py` | LLM (Ollama or Gemini), only if picked on the upload page; fills missing fields and settles unsure ones |
 | 10 | `app/classify.py` | LHDN classification code per item |
 | 11 | `app/readiness.py` | 0–100 readiness score and what to fix first |
 
@@ -27,7 +28,7 @@ the page. Money is always decided by the arithmetic checks.
 
 ## 1. Install (Windows, once)
 
-Use **Python 3.12** (onnxruntime has no wheels yet for the newest versions).
+Use **Python 3.12 or newer** (the deployed image uses 3.14).
 
 ```
 cd ai-service
@@ -49,8 +50,29 @@ python -m train.train_classifier
 ## 2. Run on localhost
 
 ```
-uvicorn app.main:app --reload --port 8001
+uvicorn app.main:app --reload --port 8001 --env-file .env
 ```
+
+`--env-file .env` loads the settings in this folder's `.env` file (create it;
+it is in `.gitignore`). Leave the option out if there is no `.env`. The
+service does not read `.env` by itself. Write values without quotes:
+
+```
+GEMINI_API_KEY=AIza...
+GEMINI_MODELS=gemini-3.8-flash,gemini-3.5-flash-lite
+```
+
+| Setting | Default | What |
+|---|---|---|
+| `GEMINI_API_KEY`, `GEMINI_MODELS` | none | Lets the upload page offer Gemini (`LLM_SETUP.md`) |
+| `LLM_ENABLED`, `LLM_PROVIDER` | off | Only what the upload page's switch starts on |
+| `LLM_DEBUG` | off | `1` prints what is sent to the LLM. Your own PC only: it prints invoice text |
+| `OCR_ENGINE` | `auto` | `rapid` (RapidOCR), `tesseract`, or `auto` (RapidOCR, Tesseract as fallback) |
+| `AI_SERVICE_TOKEN` | none | Deployed only: every call must carry it in `X-AI-Token` (`/health` stays open) |
+| `AI_DATABASE_URL` | none | Deployed only: keep the learning in PostgreSQL instead of `data/` |
+
+Locally leave the last two unset: nothing is checked and learning stays in
+files, as before.
 
 | Open | What it is |
 |---|---|
@@ -111,21 +133,24 @@ with `{"key": "name:contoso traders"}` removes a whole learned layout.
 
 The learning is stored in `data/learning.json`, snapshots in
 `data/snapshots/` (kept 30 days), and training records in `kie/data/own/`.
-Delete them to start from nothing. Learning is shared by every company
-using the service. The request formats for your own review screen are in
+Delete them to start from nothing. When deployed with `AI_DATABASE_URL`, all
+three are kept in PostgreSQL instead (tables `ai_kv`, `ai_log`, `ai_snapshot`).
+Learning is shared by every company using the service. The request formats for your own review screen are in
 `REVIEW_API.md`.
 
-## 3. Switch on the local LLM (optional)
+## 3. An LLM (optional)
 
-See `LLM_SETUP.md`. In short: install Ollama from https://ollama.com/download,
-run `ollama pull llama3.2`, then start the service with:
+See `LLM_SETUP.md`. The upload page has a switch, **Off / Ollama / Gemini**;
+each upload uses the one picked. An option can be picked when this service can
+use it (`GET /llm/options` says why one is greyed out):
 
-```
-$env:LLM_ENABLED="1"
-uvicorn app.main:app --reload --port 8001
-```
+- **Ollama** (on your PC): install it from https://ollama.com/download, run
+  `ollama pull llama3.2`, and keep the Ollama app running.
+- **Gemini**: put `GEMINI_API_KEY` and `GEMINI_MODELS` in `.env` (above).
+  Sample or fictional invoices only: on the free tier Google may use what is sent.
 
-`/health` should then show `"llm": {"reachable": true, "model_downloaded": true, …}`.
+`/health` shows the default LLM and, for Gemini, each model's state and a
+`key_hint` to confirm the right key was loaded.
 
 ## 4. The layout model (optional)
 
@@ -152,7 +177,10 @@ skip when the sample images are missing.
 | `test_learning.py`, `test_layout_learning.py` | Learning from corrections: labels, positions, fingerprint, item columns, training records |
 | `test_purchase_order.py` | Purchase-order rules: SUPPLIER block, PO No, US dates, currency |
 | `test_kie.py` | Layout-model data pipeline and merge (training smoke test needs torch) |
-| `test_llm.py` | LLM fallback: fills only printed values, never overwrites, Ollama down |
+| `test_llm.py`, `test_llm_weighing.py` | LLM step: only printed values, weighing LLM against rules, Ollama down |
+| `test_llm_gemini.py`, `test_llm_choice.py`, `test_llm_settings.py` | Gemini (fallback between models, quota), the per-upload switch, settings |
+| `test_simple_invoice.py`, `test_address.py`, `test_glued_dates.py`, `test_label_colon.py` | Template invoices, addresses, dates glued to labels, labels with a lone colon |
+| `test_deploy.py` | The shared secret; learning kept in PostgreSQL (needs `AI_TEST_DATABASE_URL`, skipped otherwise) |
 | `test_api.py`, `test_classify.py` | API endpoints, classification |
 
 Field accuracy on real receipts (the number for the report):
@@ -173,16 +201,49 @@ $env:LLM_ENABLED="1"; $env:LLM_MODE="always"; python -m evaluate.evaluate_fields
 ## Privacy
 
 Real receipts carry personal data. `samples/`, `evaluate/data/`,
-`data/learning.json`, `data/snapshots/`, `kie/data/` and `models/kie/` are
-all in `.gitignore`. Keep them local; never push them to GitHub.
+`data/learning.json`, `data/snapshots/`, `kie/data/`, `models/kie/` and `.env`
+are all in `.gitignore`. Keep them local; never push them to GitHub.
 
 ## Connecting from Node
 
-Set `AI_SERVICE_URL=http://127.0.0.1:8001` in the backend's `.env`. Node
-calls the following endpoints:
+Set `AI_SERVICE_URL=http://127.0.0.1:8001` in the backend's `.env`. When
+deployed, the backend also sends `X-AI-Token` (its `AI_SERVICE_TOKEN`, the
+same value as this service's). Node calls the following endpoints:
 
 | Endpoint | When |
 |---|---|
-| `POST /extract` | On upload; store the returned `extraction_id` with the draft invoice |
+| `GET /llm/options` | When the upload page opens: which LLM choices are available |
+| `POST /extract?llm=off\|ollama\|gemini` | On upload; store the returned `extraction_id` with the draft invoice |
 | `POST /corrections` | On save, with `extraction_id` and every field's `{extracted, corrected}` |
 | `POST /classify` | When the user edits an item description |
+
+## Deploying (Google Cloud Run)
+
+The full guide, with the backend and database, is `DEPLOYMENT.md` in the
+InvoSmart repository (step 3). In short:
+
+- **`Dockerfile`** builds the image: Python 3.14, `requirements-deploy.txt`
+  (pinned versions, no training packages), only `app/`, `kie/schema.py` and
+  the item classifier. The layout model is left out (`KIE_DISABLE=1`) and
+  RapidOCR is used. `.dockerignore` keeps receipts, learned data, the venv and
+  `.env` out of the image.
+- **Cloud Run**: deploy from this repository with the Dockerfile; 2 GiB
+  memory (OCR peaks at about 0.6–0.9 GB per read), 1 CPU, **maximum 1
+  instance** (the learning is one record; two instances would overwrite each
+  other), timeout 180 s, concurrency 2.
+- **Settings**: `AI_SERVICE_TOKEN` (the same secret as the backend's),
+  `AI_DATABASE_URL` (the Supabase connection string, so learning survives
+  restarts), optionally `GEMINI_API_KEY` and `GEMINI_MODELS`. Never
+  `LLM_DEBUG`.
+- Check: `/health` answers; `/llm/options` without the token answers
+  `{"detail":"Not allowed"}`.
+
+Every push to `main` rebuilds and redeploys it.
+
+To copy the learning out of the database as files (for retraining on your PC):
+
+```
+pip install "psycopg[binary]"          # once; only needed for this
+$env:AI_DATABASE_URL="<connection string>"
+python -m app.persist export learning-backup
+```

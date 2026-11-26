@@ -27,17 +27,24 @@ import io
 import json
 import os
 import re
+import logging
 import threading
 import time
 from pathlib import Path
 
 from .lexicon import normalise
 
+log = logging.getLogger("invosmart.memory")
 _HERE = Path(__file__).resolve().parent
 STORE_PATH = Path(os.getenv("LEARNING_STORE", _HERE.parent / "data" / "learning.json"))
 LOG_PATH = STORE_PATH.with_name("corrections.jsonl")
 
 FIELD_KEYS_REMEMBERED = ("tin", "registration_no", "sst", "supplier_phone", "supplier_name")
+
+
+def _uses_db() -> bool:
+    from . import persist
+    return persist.using_database()
 
 
 def supplier_key(name: str | None) -> str:
@@ -61,6 +68,15 @@ class LearningStore:
 
     # ── persistence ──────────────────────────────────────────────────────
     def _load(self) -> None:
+        from . import persist
+        if persist.using_database():                   # deployed: the database (persist.py)
+            try:
+                v = persist.kv_get("learning")
+                if v:
+                    self.data.update(json.loads(v))
+            except Exception as e:
+                log.error("Could not load the learning store from the database: %s", e)
+            return
         if self.path.exists():
             try:
                 self.data.update(json.loads(self.path.read_text(encoding="utf-8")))
@@ -68,12 +84,20 @@ class LearningStore:
                 pass
 
     def _save(self) -> None:
+        from . import persist
+        if persist.using_database():
+            persist.kv_put("learning", json.dumps(self.data, ensure_ascii=False))
+            return
         self.path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.path.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.data, indent=1, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, self.path)
 
     def _log(self, record: dict) -> None:
+        from . import persist
+        if persist.using_database():
+            persist.log_append("corrections", record)
+            return
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -192,22 +216,30 @@ class LearningStore:
             "classification_entries": len(self.data["classification"]),
             "suppliers": len(self.data["suppliers"]),
             **self.data.get("stats", {}),
-            "store": str(self.path),
+            "store": "database (AI_DATABASE_URL)" if _uses_db() else str(self.path),
         }
+
+    def _log_records(self) -> list[dict]:
+        from . import persist
+        if persist.using_database():
+            return persist.log_read("corrections")
+        out = []
+        if self.log_path.exists():
+            for line in self.log_path.read_text(encoding="utf-8").splitlines():
+                try:
+                    out.append(json.loads(line))
+                except ValueError:
+                    continue
+        return out
 
     # ── export for retraining ────────────────────────────────────────────
     def export_real_lines(self) -> str:
         """CSV (description, code, supplier, group) from the correction log — the
         file train_classifier.py merges at 3x weight."""
         rows: dict[tuple[str, str], str] = {}
-        if self.log_path.exists():
-            for line in self.log_path.read_text(encoding="utf-8").splitlines():
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if rec.get("kind") == "item" and rec.get("description") and rec.get("corrected_code"):
-                    rows[(rec["description"], rec.get("supplier") or "")] = rec["corrected_code"]
+        for rec in self._log_records():
+            if rec.get("kind") == "item" and rec.get("description") and rec.get("corrected_code"):
+                rows[(rec["description"], rec.get("supplier") or "")] = rec["corrected_code"]
         buf = io.StringIO()
         w = csv.writer(buf)
         w.writerow(["description", "code", "supplier", "group"])

@@ -45,6 +45,26 @@ EXTRACT_BUDGET_S = float(os.getenv("EXTRACT_BUDGET_S", "100"))
 
 app = FastAPI(title="InvoSmart AI Service", version="2.0")
 
+
+# ── Only the InvoSmart backend may call this service ───────────────────────
+# Deployed (Cloud Run) the service has a public address. With AI_SERVICE_TOKEN
+# set, every request must carry the same value in the X-AI-Token header (the
+# backend sends it); only /health stays open, for the platform's checks.
+# Unset (your PC): nothing is checked, as before.
+_OPEN_PATHS = {"/health"}
+
+
+@app.middleware("http")
+async def _require_token(request, call_next):
+    import hmac
+    token = os.getenv("AI_SERVICE_TOKEN", "").strip()
+    if token and request.url.path not in _OPEN_PATHS and request.method != "OPTIONS":
+        given = request.headers.get("x-ai-token", "")
+        if not hmac.compare_digest(given.encode(), token.encode()):
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"detail": "Not allowed"}, status_code=401)
+    return await call_next(request)
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:3000", "http://localhost:4200"],

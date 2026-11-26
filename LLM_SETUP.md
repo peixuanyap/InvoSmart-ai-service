@@ -1,4 +1,4 @@
-# Local LLM fallback (Ollama + Llama 3.2)
+# LLM step (Ollama on your PC, or Gemini)
 
 The AI service can ask a local language model for fields that the rules, the
 supplier memory, the learned templates and the layout model all missed. It is
@@ -156,7 +156,7 @@ text the OCR did not find.
 
 ## Gemini instead of Ollama (for a deployed server)
 
-A small hosting plan (Render's free or starter plans) has no room to run a model, so Ollama
+The deployed ai-service (Google Cloud Run) has no room to run a model, so Ollama
 cannot be deployed there. Google's Gemini API runs the model on Google's servers
 instead: the ai-service only sends it the receipt over HTTPS. Everything above
 still applies: it runs last, only for fields that are missing or unsure, a value
@@ -171,7 +171,9 @@ tier), Google does not use the content to improve its products.
 
 1. Create an API key in Google AI Studio (aistudio.google.com, "Get API key").
    Note the model names it lists for your key and their free limits.
-2. Set these (PowerShell shown; on Render, add them under Environment):
+2. Set these. Easiest on your PC: put them in this folder's `.env` (no quotes) and
+   start with `uvicorn app.main:app --reload --port 8001 --env-file .env`.
+   PowerShell shown below; on Cloud Run, add them under **Variables & secrets**:
 
 ```
 $env:LLM_ENABLED="1"
@@ -227,7 +229,7 @@ A choice can be picked only when this server can use it, which
 | Ollama | Ollama is running and `LLM_MODEL` is downloaded | "Ollama is not running on this server" |
 | Gemini | `GEMINI_API_KEY` and `GEMINI_MODELS` are set, and a model is not resting | "No Gemini API key is set" / "out of quota until …" |
 
-So on Render (no Ollama), set only the Gemini settings: Off and Gemini are offered,
+So on Cloud Run (no Ollama), set only the Gemini settings: Off and Gemini are offered,
 Ollama is greyed out. Picking Gemini shows a reminder that the document goes to
 Google. The review step says which LLM read the document, which fields it filled
 (tagged **AI**), and offers **Read again with** another choice.
@@ -252,7 +254,7 @@ Every read then prints its LLM steps in the ai-service terminal, lines starting 
 [LLM] ── result: used
 ```
 
-It prints invoice text, so use it on your own machine only, not on Render. The API key is
+It prints invoice text, so use it on your own machine only, never on Cloud Run. The API key is
 never printed (it travels in a request header). Without `LLM_DEBUG` nothing is printed.
 
 Other ways to see whether the LLM is on:

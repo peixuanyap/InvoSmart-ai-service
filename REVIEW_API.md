@@ -5,6 +5,9 @@ to let users correct a document by **pointing at it**, so that the AI service
 learns the layout. `app/static/review.html` (`/debug/review`) is a complete
 working example in plain JavaScript; copy its behaviour.
 
+When the service is deployed with `AI_SERVICE_TOKEN` set, every call below must
+carry the same value in the `X-AI-Token` header (the InvoSmart backend adds it).
+
 ## 1. Read the document with its page
 
 ```

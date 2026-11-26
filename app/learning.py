@@ -104,9 +104,8 @@ def _labelish(w) -> bool:
 
 # ── snapshots ───────────────────────────────────────────────────────────────
 def save_snapshot(result: OcrResult, payload: dict) -> str:
+    from . import persist
     sid = uuid.uuid4().hex
-    d = _snap_dir()
-    d.mkdir(parents=True, exist_ok=True)
     regions = payload.get("regions") or {}
     snap = {
         "id": sid, "t": int(time.time()), "page_width": result.page_width, "page_height": result.page_height,
@@ -120,6 +119,11 @@ def save_snapshot(result: OcrResult, payload: dict) -> str:
         "field_words": payload.get("field_words") or {},
         "item_words": payload.get("item_words") or [],
     }
+    if persist.using_database():                       # deployed: survives restarts (persist.py)
+        persist.snapshot_put(sid, snap, SNAPSHOT_MAX, SNAPSHOT_DAYS)
+        return sid
+    d = _snap_dir()
+    d.mkdir(parents=True, exist_ok=True)
     (d / f"{sid}.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
     _prune(d)
     return sid
@@ -138,6 +142,9 @@ def _prune(d: Path) -> None:
 def load_snapshot(sid: str | None) -> dict | None:
     if not sid or not re.fullmatch(r"[0-9a-f]{32}", str(sid)):
         return None
+    from . import persist
+    if persist.using_database():
+        return persist.snapshot_get(sid)
     p = _snap_dir() / f"{sid}.json"
     return json.loads(p.read_text(encoding="utf-8")) if p.exists() else None
 
@@ -636,7 +643,11 @@ def _save_training_record(snapshot: dict, words: list[tuple[Word, int]], marks: 
            "width": int(snapshot.get("page_width") or 1000), "height": int(snapshot.get("page_height") or 1000),
            "words": [{"text": w.text, "box": [int(w.x), int(w.y), int(w.right), int(w.bottom)]} for w, _ in words],
            "labels": labels, "verified": True, "meta": {"from": "correction"}}
-    save_record(rec, _own_dir())
+    from . import persist
+    if persist.using_database():                       # kept for retraining: python -m app.persist export
+        persist.log_append("kie_own", rec)
+    else:
+        save_record(rec, _own_dir())
     return rec["id"]
 
 
