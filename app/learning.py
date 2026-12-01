@@ -404,8 +404,27 @@ def _value_forms(field: str, value: str) -> list[str]:
     return [f for f in (_norm_alnum(x) for x in forms) if len(f) >= 3]
 
 
+def _find_block_words(lines: list[Line], value: str) -> list[Word] | None:
+    """
+    A value printed over several lines (an address): the words of each of its
+    parts, found in order the way the review overlay boxes them
+    (annotate._locate_block), so a confirmed address teaches the layout too.
+    """
+    from types import SimpleNamespace
+    from .annotate import _locate_block
+    boxes = _locate_block(SimpleNamespace(lines=lines), value, set())
+    if not boxes:
+        return None
+    found = [w for ln in lines for w in ln.words
+             if any(x0 - 1 <= (w.x + w.right) / 2 <= x1 + 1 and y0 - 1 <= (w.y + w.bottom) / 2 <= y1 + 1
+                    for x0, y0, x1, y1 in boxes)]
+    return found or None
+
+
 def _find_value_words(lines: list[Line], field: str, value: str) -> list[Word] | None:
     """No words pointed at: find the value in the text (the older, guessing path)."""
+    if field in ADDRESS_FIELDS:                   # several lines: matched part by part
+        return _find_block_words(lines, value)
     forms = _value_forms(field, value)
     if not forms:
         return None
@@ -420,6 +439,27 @@ def _find_value_words(lines: list[Line], field: str, value: str) -> list[Word] |
                 if not any(f.startswith(acc) for f in forms):
                     break
     return None
+
+
+def _glued_lead(first_word: str, field: str, value: str) -> str:
+    """
+    The label printed glued to the front of a value's first word: "INVOICE//"
+    in "INVOICE//INV071124", "Tel:" in "Tel:603-62522348". The learned layout
+    finds that whole word next time, so the label must be cut off again.
+    """
+    forms = _value_forms(field, value)
+    if field.endswith("_phone"):
+        digits = _norm_alnum(value)
+        forms += ["0" + digits[2:]] if digits.startswith("60") else []
+    for i in range(1, len(first_word)):
+        if first_word[i - 1].isalnum() or not re.search(r"[A-Za-z]", first_word[:i]):
+            continue                                    # a label has letters and ends in punctuation: "No.:", "Tel:"
+        rest = _norm_alnum(first_word[i:])
+        if rest and any(f.startswith(rest) or rest.startswith(f) for f in forms):
+            while i < len(first_word) and not first_word[i].isalnum():
+                i += 1                                   # all of it: "INVOICE//", not "INVOICE/"
+            return first_word[:i]
+    return ""
 
 
 def _rule_for(val: list[Word], words: list[tuple[Word, int]], pw: float, ph: float, line_of: dict,
@@ -585,6 +625,11 @@ def learn(snapshot: dict, final: dict[str, str | None], supplier_name: str | Non
             taken = {id(w) for f2, ws in value_words.items() if f2 != field for w in ws}
             rule = _rule_for(val, words, pw, ph, line_of, taken, fixed)
             e = _record_rule(tpl["fields"], field, rule)
+            lead = _glued_lead(val[0].text, field, str(final.get(field)))
+            if lead:
+                e["lead"] = lead
+            else:
+                e.pop("lead", None)
             learned["fields"].append({"field": field, "rel": e["rel"], "anchor": " ".join(e["anchor"]),
                                       "pointed": bool(marks.get(field))})
 
@@ -772,6 +817,9 @@ def apply_template(result: OcrResult, keys: list[str], field_map: dict, tpl: dic
                 tail = _read_rule(e, result)
             except Exception:
                 tail = None
+            lead = e.get("lead") or ""
+            if tail and lead and tail.lower().startswith(lead.lower()):
+                tail = tail[len(lead):]                    # "INVOICE//INV071124" -> "INV071124"
             v = _template_value(field, tail) if tail else None
         else:                                              # a rule learned before pointing existed
             v = _legacy_rule_value(field, e, lines)
@@ -779,7 +827,12 @@ def apply_template(result: OcrResult, keys: list[str], field_map: dict, tpl: dic
             continue
         f = field_map.get(field)
         conf = 92.0 if e["count"] >= 2 else 86.0
-        if f is not None and f.value and _norm_alnum(f.value) == _norm_alnum(v):
+        same_block = (field in ADDRESS_FIELDS and f is not None and f.value
+                      and _norm_alnum(str(f.value).split(",")[0]) == _norm_alnum(v.split(",")[0]))
+        if same_block or (f is not None and f.value and _norm_alnum(f.value) == _norm_alnum(v)):
+            # Agreement. For an address starting on the same line as the rules'
+            # one, the rules' block is kept: they read until the block ends,
+            # the layout only as many lines as last time.
             f.confidence = max(f.confidence, conf)
             f.source = f.source if "template" in f.source else f"{f.source}+template"
         else:

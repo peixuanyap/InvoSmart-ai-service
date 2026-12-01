@@ -120,6 +120,10 @@ def _find_span(line_words, value: str):
             joined = ""
             for j in range(i, n):
                 joined += ("|" if joined else "") + _marked(line_words[j].text)
+                # One separator between words, however much punctuation: a word
+                # ending in "." or "," ("No." "7,") would otherwise leave "NO||7"
+                # and "No. 7" would never match.
+                joined = re.sub(r"\|{2,}", "|", joined)
                 flat = joined.replace("|", "")
                 hit = _aligned(joined, target) if not partial else (
                     flat in target and len(flat) >= max(4, len(target) - 2))

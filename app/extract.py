@@ -1343,7 +1343,12 @@ def _model_value(field: str, text: str) -> str | None:
         return m.group(0).replace(" ", "").upper() if m else None
     if field == "registration_no":
         m = RE_BRN_SUFFIXED.search(t) or RE_BRN.search(t)
-        return m.group(1) if m and m.groups() else (m.group(0) if m else None)
+        if m:
+            return m.group(1) if m.groups() else m.group(0)
+        # An old-style number printed without its hyphen ("289892V"), as the
+        # labelled reader (RE_BRN_ANCHORED) accepts it.
+        m = re.fullmatch(r"\s*(\d{6,7}-?[A-Z])\s*", t)
+        return m.group(1) if m else None
     if field in ("supplier_phone", "buyer_phone"):
         d = re.sub(r"\D", "", t)
         return d if len(d) >= 9 else None
