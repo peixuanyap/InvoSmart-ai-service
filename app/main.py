@@ -1,8 +1,11 @@
 """
 InvoSmart AI microservice.
 
+    venv\Scripts\activate
+    
     uvicorn app.main:app --reload --reload-dir app --port 8001
     uvicorn app.main:app --reload --port 8001
+    uvicorn app.main:app --reload --port 8001 --env-file .env
 
 Contract with the Node backend: this service is STATELESS and knows nothing
 about your database, users or LHDN credentials. It takes bytes in, returns a
@@ -482,6 +485,43 @@ def classify_batch(payload: dict) -> dict:
         raise HTTPException(400, "items must be a list")
     return _batch(get_model(), items, payload.get("supplier_name"), payload.get("context"),
                   use_llm=payload.get("use_llm", True) is not False)
+
+
+@app.post("/similar")
+def similar(payload: dict) -> dict:
+    """
+    Ranks candidate texts by similarity to a query (similar.py), for the
+    backend's suggestions: past line items for a typed description
+    (kind "item"), or saved clients for a name read off a receipt (kind
+    "name"). Stateless: the candidates come from the backend and are not kept.
+    Body: {"query": "...", "candidates": ["...", ...], "kind": "item"|"name", "top_k": 8}
+    Returns {"matches": [{"index", "score"}], "method": "..."}.
+    """
+    from .similar import rank
+    payload = payload or {}
+    cands = payload.get("candidates")
+    if not isinstance(cands, list):
+        raise HTTPException(400, "candidates must be a list")
+    kind = payload.get("kind") if payload.get("kind") in ("item", "name") else "item"
+    return rank(str(payload.get("query") or ""), cands, kind, int(payload.get("top_k") or 8))
+
+
+@app.post("/explain")
+def explain(payload: dict) -> dict:
+    """
+    Plain-language explanations of LHDN rejection reasons the backend's own
+    table does not cover (explain.py). Only the error text and field path are
+    sent, never the invoice.
+    Body: {"errors": [{"id": 0, "text": "...", "path": "document.Invoice..."}],
+           "document_type": "01"}
+    Returns {"items": [{"id", "title", "what", "fix": [...]}], "llm": {...report}}.
+    """
+    from .explain import explain_errors
+    payload = payload or {}
+    errors = payload.get("errors")
+    if not isinstance(errors, list):
+        raise HTTPException(400, "errors must be a list")
+    return explain_errors(errors, payload.get("document_type"))
 
 
 # ── Learning from corrections ────────────────────────────────────────────────
